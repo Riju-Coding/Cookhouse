@@ -71,6 +71,8 @@ interface MealPlanStructureData {
     subMealPlanId: string
     subMealPlanName?: string
     maxFrequency?: number
+    preQtyPiece?: number
+    preQtyKg?: number
   }[]
 }
 
@@ -135,6 +137,14 @@ export default function MealPlanStructurePage() {
 
   const [baseStructure, setBaseStructure] = useState<Record<string, BaseService[]>>({})
   const [weeklyStructure, setWeeklyStructure] = useState<WeeklyStructure>({})
+  const [dailyMG, setDailyMG] = useState<{ [day: string]: number }>({})
+
+  const updateDailyMG = (day: string, value: number) => {
+    setDailyMG((prev) => ({
+      ...prev,
+      [day]: Math.max(0, value),
+    }))
+  }
 
   const [clipboard, setClipboard] = useState<MealPlanStructureData[] | null>(null)
 
@@ -165,6 +175,7 @@ export default function MealPlanStructurePage() {
   const [isLoadingAllData, setIsLoadingAllData] = useState(false)
   const [allCompaniesWithBuildings, setAllCompaniesWithBuildings] = useState<Array<{ company: Company; buildings: Building[] }>>([])
   const [allBuildingsWeeklyStructure, setAllBuildingsWeeklyStructure] = useState<Record<string, WeeklyStructure>>({})
+  const [allBuildingsDailyMG, setAllBuildingsDailyMG] = useState<Record<string, Record<string, number>>>({})
   const [editingBuildingId, setEditingBuildingId] = useState<string | null>(null)
   const [editingBuildingStructure, setEditingBuildingStructure] = useState<WeeklyStructure>({})
 
@@ -322,9 +333,11 @@ export default function MealPlanStructurePage() {
           const docSnap = snapshot.docs[0]
           setCurrentAssignmentId(docSnap.id) 
           setWeeklyStructure(docSnap.data().weekStructure || {})
+          setDailyMG(docSnap.data().dailyMG || {})
         } else {
           setCurrentAssignmentId(null)
           setWeeklyStructure({})
+          setDailyMG({})
         }
         setLoading(false)
       }, (error) => {
@@ -365,6 +378,7 @@ export default function MealPlanStructurePage() {
           const assignmentsData = snapshot.docs.map(doc => doc.data() as MealPlanStructureAssignment)
           const data: Array<{ company: Company; buildings: Building[] }> = []
           const weeklyData: Record<string, WeeklyStructure> = {}
+          const mgData: Record<string, Record<string, number>> = {}
 
           for (const company of companies) {
             const companyBuildings = activeBuildings
@@ -385,12 +399,16 @@ export default function MealPlanStructurePage() {
 
               if (buildingMealPlanAssignment && buildingMealPlanAssignment.weekStructure) {
                 weeklyData[buildingId] = buildingMealPlanAssignment.weekStructure
+                if (buildingMealPlanAssignment.dailyMG) {
+                  mgData[buildingId] = buildingMealPlanAssignment.dailyMG
+                }
               }
             }
           }
 
           setAllCompaniesWithBuildings(data)
           setAllBuildingsWeeklyStructure(weeklyData)
+          setAllBuildingsDailyMG(mgData)
           setIsLoadingAllData(false)
         })
       } catch (error) {
@@ -471,15 +489,23 @@ export default function MealPlanStructurePage() {
       // 2. Sync ONLY the `maxFrequency` property across ALL 7 days.
       // This preserves user's daily check/uncheck selections perfectly.
       const frequencyMap = new Map<string, number>()
+      const pieceQtyMap = new Map<string, number | undefined>()
+      const kgQtyMap = new Map<string, number | undefined>()
       newMealPlans.forEach(mp => {
         mp.subMealPlans?.forEach(smp => {
           if (smp.maxFrequency !== undefined) {
             frequencyMap.set(smp.subMealPlanId, smp.maxFrequency)
           }
+          if (smp.preQtyPiece !== undefined) {
+            pieceQtyMap.set(smp.subMealPlanId, smp.preQtyPiece)
+          }
+          if (smp.preQtyKg !== undefined) {
+            kgQtyMap.set(smp.subMealPlanId, smp.preQtyKg)
+          }
         })
       })
 
-      if (frequencyMap.size > 0) {
+      if (frequencyMap.size > 0 || pieceQtyMap.size > 0 || kgQtyMap.size > 0) {
         DAYS.forEach((currentDay) => {
           if (currentDay === day) return // Already updated
 
@@ -504,10 +530,28 @@ export default function MealPlanStructurePage() {
                     const newFreq = frequencyMap.get(smp.subMealPlanId)
                     if (smp.maxFrequency !== newFreq) {
                       mpChanged = true
-                      return { ...smp, maxFrequency: newFreq }
+                      smp = { ...smp, maxFrequency: newFreq }
+                      mpChanged = true
                     }
                   }
-                  return smp
+                  if (pieceQtyMap.has(smp.subMealPlanId)) {
+                    const newPiece = pieceQtyMap.get(smp.subMealPlanId)
+                    if (smp.preQtyPiece !== newPiece) {
+                      smp = { ...smp, preQtyPiece: newPiece }
+                      mpChanged = true
+                    }
+                  }
+                  if (kgQtyMap.has(smp.subMealPlanId)) {
+                    const newKg = kgQtyMap.get(smp.subMealPlanId)
+                    if (smp.preQtyKg !== newKg) {
+                      smp = { ...smp, preQtyKg: newKg }; mpChanged = true; } } /*
+                      mpChanged = true
+                    }
+                  }
+
+                    }
+                  }
+                  */ return smp
                 })
 
                 if (mpChanged) {
@@ -903,6 +947,7 @@ export default function MealPlanStructurePage() {
         companyName: company?.name || "",
         buildingName: building?.name || "",
         weekStructure: weeklyStructure,
+        dailyMG: dailyMG,
         status: "active",
       }
 
@@ -916,7 +961,8 @@ export default function MealPlanStructurePage() {
           requestedByUserName: userProfile?.name || 'Company User',
           mealPlanStructurePayload: {
             originalAssignmentId: currentAssignmentId,
-            proposedWeekStructure: weeklyStructure
+            proposedWeekStructure: weeklyStructure,
+            proposedDailyMG: dailyMG
           }
         };
         await approvalRequestsService.add(payload);
@@ -969,6 +1015,7 @@ export default function MealPlanStructurePage() {
           companyName: company?.name || "",
           buildingName: targetBuilding?.name || "",
           weekStructure: weeklyStructure,
+        dailyMG: dailyMG,
           status: "active",
         }
 
@@ -1600,7 +1647,7 @@ export default function MealPlanStructurePage() {
                         return (
                           <div key={mp.id} className="space-y-1">
                             <div className="flex items-center space-x-2 py-2 bg-gray-50 rounded px-2">
-                              <Checkbox disabled={!canEditStructure} 
+                              <Checkbox 
                                 id={`choice-mp-${mp.id}`} 
                                 checked={isSelected} 
                                 onCheckedChange={(checked) => {
@@ -1619,7 +1666,7 @@ export default function MealPlanStructurePage() {
                               <div className="ml-6 space-y-1">
                                 {subMealsForPlan.map((smp) => (
                                   <div key={smp.id} className="flex items-center space-x-2">
-                                    <Checkbox disabled={!canEditStructure} 
+                                    <Checkbox 
                                       id={`choice-smp-${smp.id}`} 
                                       checked={currentAssignment?.subMealPlans?.some(s => s.subMealPlanId === smp.id) || false}
                                       onCheckedChange={(checked) => {
@@ -1812,7 +1859,39 @@ export default function MealPlanStructurePage() {
                           key={day}
                           className="min-w-[240px] text-center capitalize font-semibold bg-white border-r border-b text-gray-900"
                         >
-                          {day}
+                          <div className="flex flex-col items-center gap-1.5 py-1">
+                            <span className="font-bold text-sm tracking-wide text-gray-900">{day}</span>
+                            <div className="flex items-center gap-1.5 bg-amber-50/90 border border-amber-300 px-2 py-0.5 rounded-md shadow-xs" title={`Planned Minimum Guarantee (MG) / Headcount for ${day}`}>
+                              <span className="text-[11px] font-bold text-amber-800">MG:</span>
+                              <Input
+                                type="number"
+                                min="0"
+                                value={dailyMG[day] !== undefined && dailyMG[day] !== 0 ? dailyMG[day] : ""}
+                                placeholder="100"
+                                className="h-6 w-16 text-xs text-center px-1 bg-white border-amber-300 font-bold text-amber-900 focus-visible:ring-amber-500"
+                                onChange={(e) => {
+                                  const val = parseInt(e.target.value, 10)
+                                  updateDailyMG(day, isNaN(val) ? 0 : val)
+                                }}
+                              />
+                              <span className="text-[11px] font-medium text-amber-700">pax</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  const val = dailyMG[day] || 0
+                                  const newMg: Record<string, number> = {}
+                                  DAYS.forEach((d) => { newMg[d] = val })
+                                  setDailyMG(newMg)
+                                  toast({ title: "MG Applied to All Days", description: `Set ${val} pax for all 7 days.` })
+                                }}
+                                title="Apply this MG headcount to all 7 days of the week"
+                                className="ml-1 text-[10px] font-semibold text-amber-700 hover:text-amber-950 bg-amber-200/60 hover:bg-amber-200 px-1 py-0.5 rounded cursor-pointer transition-colors"
+                              >
+                                All
+                              </button>
+                            </div>
+                          </div>
                         </TableHead>
                       ))}
                     </TableRow>
@@ -2031,11 +2110,11 @@ export default function MealPlanStructurePage() {
                                                             {selectedSmps.length > 0 && (
                                                                <div className="flex flex-col gap-1.5 w-full">
                                                                   {selectedSmps.map(smp => {
-                                                                     const freq = currentMp?.subMealPlans?.find(s => s.subMealPlanId === smp.id)?.maxFrequency ?? globalFrequencies[smp.id] ?? 7;
+                                                                     const subPlanItem = currentMp?.subMealPlans?.find(s => s.subMealPlanId === smp.id); const freq = subPlanItem?.maxFrequency ?? globalFrequencies[smp.id] ?? 7; const pieceQty = subPlanItem?.preQtyPiece; const kgQty = subPlanItem?.preQtyKg;
                                                                      return (
-                                                                        <div key={smp.id} className="flex flex-row items-center justify-between gap-1 p-1 rounded border border-blue-300 bg-blue-50 hover:border-blue-400 transition-colors whitespace-nowrap overflow-hidden">
+                                                                        <div key={smp.id} className="flex flex-col gap-1 p-1.5 rounded border border-blue-300 bg-blue-50 hover:border-blue-400 transition-colors text-xs shadow-xs"><div className="flex items-center justify-between gap-1">
                                                                            <div className="flex items-center gap-1.5 overflow-hidden">
-                                                                              <Checkbox disabled={!canEditStructure} 
+                                                                              <Checkbox 
                                                                                  id={`chk-${day}-${mp.id}-${smp.id}`}
                                                                                  checked={true}
                                                                                  onCheckedChange={(c) => {
@@ -2068,7 +2147,7 @@ export default function MealPlanStructurePage() {
                                                                                     updateMealPlansForSubService(day, svc.serviceId, subSvc.subServiceId, newPlans);
                                                                                  }}
                                                                               />
-                                                                              <span className="text-[9px] text-gray-500 ml-0.5">/w</span>
+                                                                              <span className="text-[9px] text-gray-500 ml-0.5">/w</span></div></div><div className="flex items-center gap-1 pt-1 border-t border-blue-200/70 text-[10px]"><div className="flex items-center gap-0.5 flex-1" title="Piece pre-quantity (Pcs / pax)"><span className="text-[9px] font-bold text-amber-700">Pcs:</span><Input type="number" step="0.5" min="0" placeholder="0" className="h-5 w-full text-[10px] px-1 bg-white text-center border-amber-300 focus-visible:ring-1 focus-visible:ring-amber-500" value={pieceQty ?? ""} onChange={(e) => { const val = e.target.value === "" ? undefined : parseFloat(e.target.value); const newPlans = JSON.parse(JSON.stringify(assignedPlans)); const tMp = newPlans.find((a: any) => a.mealPlanId === mp.id); if (tMp) { tMp.subMealPlans = tMp.subMealPlans.map((s: any) => s.subMealPlanId === smp.id ? { ...s, preQtyPiece: isNaN(val as number) ? undefined : val } : s); } updateMealPlansForSubService(day, svc.serviceId, subSvc.subServiceId, newPlans); }} /></div><div className="flex items-center gap-0.5 flex-1" title="Weight pre-quantity (Kg / pax)"><span className="text-[9px] font-bold text-emerald-700">Kg:</span><Input type="number" step="0.01" min="0" placeholder="0" className="h-5 w-full text-[10px] px-1 bg-white text-center border-emerald-300 focus-visible:ring-1 focus-visible:ring-emerald-500" value={kgQty ?? ""} onChange={(e) => { const val = e.target.value === "" ? undefined : parseFloat(e.target.value); const newPlans = JSON.parse(JSON.stringify(assignedPlans)); const tMp = newPlans.find((a: any) => a.mealPlanId === mp.id); if (tMp) { tMp.subMealPlans = tMp.subMealPlans.map((s: any) => s.subMealPlanId === smp.id ? { ...s, preQtyKg: isNaN(val as number) ? undefined : val } : s); } updateMealPlansForSubService(day, svc.serviceId, subSvc.subServiceId, newPlans); }} /></div>
                                                                            </div>
                                                                         </div>
                                                                      )
@@ -2315,6 +2394,7 @@ export default function MealPlanStructurePage() {
                                         onClick={() => {
                                           setEditingBuildingId(building.id)
                                           setEditingBuildingStructure(JSON.parse(JSON.stringify(buildingWeeklyStructure)))
+                                          setDailyMG(allBuildingsDailyMG[building.id] || {})
                                         }}
                                         className="self-start"
                                       >
@@ -2332,7 +2412,14 @@ export default function MealPlanStructurePage() {
                                                   key={day}
                                                   className="min-w-[180px] text-center capitalize font-semibold bg-blue-50 border-r border-b text-gray-900 text-xs"
                                                 >
-                                                  {day}
+                                                  <div className="flex flex-col items-center">
+                                                    <span>{day}</span>
+                                                    {allBuildingsDailyMG[building.id]?.[day] !== undefined && allBuildingsDailyMG[building.id]?.[day] > 0 && (
+                                                      <span className="text-[10px] text-amber-800 font-bold bg-amber-100/70 rounded px-1 mt-0.5">
+                                                        MG: {allBuildingsDailyMG[building.id]?.[day]} pax
+                                                      </span>
+                                                    )}
+                                                  </div>
                                                 </TableHead>
                                               ))}
                                             </TableRow>
@@ -2501,7 +2588,39 @@ export default function MealPlanStructurePage() {
                           key={day}
                           className="min-w-[240px] text-center capitalize font-semibold bg-white border-r border-b text-gray-900"
                         >
-                          {day}
+                          <div className="flex flex-col items-center gap-1.5 py-1">
+                            <span className="font-bold text-sm tracking-wide text-gray-900">{day}</span>
+                            <div className="flex items-center gap-1.5 bg-amber-50/90 border border-amber-300 px-2 py-0.5 rounded-md shadow-xs" title={`Planned Minimum Guarantee (MG) / Headcount for ${day}`}>
+                              <span className="text-[11px] font-bold text-amber-800">MG:</span>
+                              <Input
+                                type="number"
+                                min="0"
+                                value={dailyMG[day] !== undefined && dailyMG[day] !== 0 ? dailyMG[day] : ""}
+                                placeholder="100"
+                                className="h-6 w-16 text-xs text-center px-1 bg-white border-amber-300 font-bold text-amber-900 focus-visible:ring-amber-500"
+                                onChange={(e) => {
+                                  const val = parseInt(e.target.value, 10)
+                                  updateDailyMG(day, isNaN(val) ? 0 : val)
+                                }}
+                              />
+                              <span className="text-[11px] font-medium text-amber-700">pax</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  const val = dailyMG[day] || 0
+                                  const newMg: Record<string, number> = {}
+                                  DAYS.forEach((d) => { newMg[d] = val })
+                                  setDailyMG(newMg)
+                                  toast({ title: "MG Applied to All Days", description: `Set ${val} pax for all 7 days.` })
+                                }}
+                                title="Apply this MG headcount to all 7 days of the week"
+                                className="ml-1 text-[10px] font-semibold text-amber-700 hover:text-amber-950 bg-amber-200/60 hover:bg-amber-200 px-1 py-0.5 rounded cursor-pointer transition-colors"
+                              >
+                                All
+                              </button>
+                            </div>
+                          </div>
                         </TableHead>
                       ))}
                     </TableRow>
@@ -2676,7 +2795,7 @@ function MealPlanSelector({
           const smpName = availableSubMealPlans.find((s) => s.id === subMealPlanId)?.name
           // Maintain global frequency or default to 7 if it has never been set anywhere
           const defaultFreq = globalFrequencies?.[subMealPlanId] ?? 7
-          currentSubs.push({ subMealPlanId, subMealPlanName: smpName || "", maxFrequency: defaultFreq })
+          const foundMaster = availableSubMealPlans.find((s) => s.id === subMealPlanId); currentSubs.push({ subMealPlanId, subMealPlanName: smpName || "", maxFrequency: defaultFreq, preQtyPiece: foundMaster?.defaultPieceQty, preQtyKg: foundMaster?.defaultKgQty })
         }
       } else {
         return {
@@ -2703,6 +2822,7 @@ function MealPlanSelector({
     onUpdate(newAssignments)
   }
 
+  const updateSubMealPlanPreQty = (mealPlanId: string, subMealPlanId: string, type: "piece" | "kg", qty?: number) => { const newAssignments = assignedMealPlans.map((mp) => { if (mp.mealPlanId !== mealPlanId) return mp; return { ...mp, subMealPlans: (mp.subMealPlans || []).map((s) => (s.subMealPlanId === subMealPlanId ? (type === "piece" ? { ...s, preQtyPiece: qty } : { ...s, preQtyKg: qty }) : s)) }; }); onUpdate(newAssignments); };
   const hasSelection = assignedMealPlans.length > 0
 
   return (
@@ -2729,7 +2849,7 @@ function MealPlanSelector({
                                  return (
                                    <div key={s.subMealPlanId} className="flex items-center justify-between gap-2">
                                      <span>{`\u21b3`} {liveSubName}</span>
-                                     <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded font-bold whitespace-nowrap">{freq}&times;/week</span>
+                                     <div className="flex items-center gap-1"><span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded font-bold whitespace-nowrap">{freq}&times;/week</span>{(s.preQtyPiece !== undefined && s.preQtyPiece !== null && s.preQtyPiece > 0) && (<span className="text-[9px] bg-amber-100 text-amber-800 px-1 py-0.5 rounded font-semibold whitespace-nowrap">{s.preQtyPiece} pcs</span>)}{(s.preQtyKg !== undefined && s.preQtyKg !== null && s.preQtyKg > 0) && (<span className="text-[9px] bg-emerald-100 text-emerald-800 px-1 py-0.5 rounded font-semibold whitespace-nowrap">{s.preQtyKg} kg</span>)}</div>
                                    </div>
                                  );
                              })}
@@ -2809,7 +2929,7 @@ function MealPlanSelector({
                         <tr key={mp.id} className={`border-b border-slate-200 hover:bg-blue-50/40 transition-colors ${rowBg}`}>
                           <td className={`sticky left-0 z-10 px-4 py-3 border-r border-slate-200 ${rowBg} shadow-[2px_0_5px_-2px_rgba(0,0,0,0.03)] align-top`}>
                             <div className="flex items-start gap-3 mt-1">
-                              <Checkbox disabled={!canEditStructure}
+                              <Checkbox
                                 id={`mp-${mp.id}`}
                                 checked={isSelected}
                                 onCheckedChange={(c) => toggleMealPlan(mp.id, c as boolean)}
@@ -2845,7 +2965,7 @@ function MealPlanSelector({
                                   !isSelected ? "opacity-60 grayscale-[0.5]" : ""
                                 } ${isSubMealSelected ? "bg-white border border-blue-200 shadow-sm" : "bg-transparent border border-transparent hover:border-slate-200"}`}>
                                   <div className="flex items-start gap-2.5">
-                                    <Checkbox disabled={!canEditStructure}
+                                    <Checkbox
                                       id={`smp-${mp.id}-${smp.id}`}
                                       checked={isSubMealSelected}
                                       disabled={!isSelected}
@@ -2862,9 +2982,9 @@ function MealPlanSelector({
                                   </div>
                                   
                                   {isSubMealSelected && (
-                                    <div className="flex items-center gap-2 ml-6 pl-2.5 border-l-2 border-blue-200 mt-1">
-                                      <span className="text-xs text-gray-500 font-medium">Freq:</span>
-                                      <div className="flex items-center gap-1.5">
+                                    <div className="flex flex-col gap-1.5 ml-6 pl-2.5 border-l-2 border-blue-200 mt-1">
+
+                                      <div className="flex items-center gap-1.5"><span className="text-xs text-gray-500 font-medium w-12">Freq:</span>
                                         <Input
                                           type="number"
                                           min="1"
@@ -2876,7 +2996,7 @@ function MealPlanSelector({
                                           }}
                                           className="w-14 h-7 text-xs px-2 text-center border-blue-300 focus-visible:ring-blue-500"
                                         />
-                                        <span className="text-xs text-gray-500 font-medium">/ wk</span>
+                                        <span className="text-xs text-gray-500 font-medium">/ wk</span></div><div className="flex items-center gap-1.5" title="Pre-filled portion per pax for piece items (e.g. 2 pcs/pax)"><span className="text-[11px] text-amber-700 font-medium w-12">Piece:</span><Input type="number" step="0.5" min="0" placeholder={smp.defaultPieceQty ? String(smp.defaultPieceQty) : "Pcs"} value={selectedSubMeal?.preQtyPiece ?? ""} onChange={(e) => { const val = e.target.value === "" ? undefined : parseFloat(e.target.value); updateSubMealPlanPreQty(mp.id, smp.id, "piece", isNaN(val as number) ? undefined : val); }} className="w-16 h-6 text-xs px-1.5 text-center border-amber-300 focus-visible:ring-amber-500" /><span className="text-[10px] text-gray-500">pcs/pax</span></div><div className="flex items-center gap-1.5" title="Pre-filled portion per pax for weight items (e.g. 0.15 kg/pax)"><span className="text-[11px] text-emerald-700 font-medium w-12">Weight:</span><Input type="number" step="0.01" min="0" placeholder={smp.defaultKgQty ? String(smp.defaultKgQty) : "Kg"} value={selectedSubMeal?.preQtyKg ?? ""} onChange={(e) => { const val = e.target.value === "" ? undefined : parseFloat(e.target.value); updateSubMealPlanPreQty(mp.id, smp.id, "kg", isNaN(val as number) ? undefined : val); }} className="w-16 h-6 text-xs px-1.5 text-center border-emerald-300 focus-visible:ring-emerald-500" /><span className="text-[10px] text-gray-500">kg/pax</span></div><div>
                                       </div>
                                     </div>
                                   )}

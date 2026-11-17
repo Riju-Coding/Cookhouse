@@ -1,12 +1,13 @@
 "use client"
 
-import { useState, useEffect, useMemo } from "react"
+import { useState, useEffect, useMemo, useCallback } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Label } from "@/components/ui/label"
+import { Progress } from "@/components/ui/progress"
 import {
   Dialog,
   DialogContent,
@@ -15,6 +16,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui/tabs"
 import {
   Plus,
   Edit,
@@ -32,7 +39,25 @@ import {
   Loader2,
   Tag,
   Layers,
-  Scale
+  Scale,
+  Check,
+  AlertCircle,
+  XCircle,
+  RefreshCw,
+  SlidersHorizontal,
+  ChevronLeft,
+  ChevronRight,
+  FileSpreadsheet,
+  HelpCircle,
+  UploadCloud,
+  CheckCheck,
+  ShieldCheck,
+  Filter,
+  ArrowUpDown,
+  FileDown,
+  Info,
+  Building2,
+  Truck
 } from "lucide-react"
 import { IngredientsForm } from "@/components/admin/ingredients-form"
 import {
@@ -59,8 +84,101 @@ import {
   type TaxTemplate,
   type Supplier,
 } from "@/lib/firestore"
+import { doc, getDoc, setDoc, updateDoc, writeBatch } from "firebase/firestore"
+import { db } from "@/lib/firebase"
+import { NOV_2026_SHEET_ITEMS, type SheetRateItem } from "@/lib/novRatesData"
+import { toast } from "@/hooks/use-toast"
+
+export interface SheetItemMapping {
+  status: "MATCHED" | "UNMATCHED" | "NO_MATCH"
+  masterId?: string
+  masterName?: string
+  matchedBy?: "auto" | "manual"
+  applied?: boolean
+  appliedAt?: string
+  appliedRate?: number
+}
+
+// ─── Helper to normalize strings for intelligent auto-matching ──────────────
+const normalizeText = (text: string) => {
+  return (text || "")
+    .toLowerCase()
+    .replace(/[^\w\s]/g, " ")
+    .replace(/\b(kg|pkt|pcs|pc|gm|g|box|bag|ltr|ml|fresh|rs|in|packet)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+const findBestMatch = (
+  sheetItem: SheetRateItem,
+  masterList: Ingredient[],
+  getSupplierFn?: (ing: Ingredient) => string
+): { master: Ingredient; score: number } | null => {
+  const sheetNorm = normalizeText(sheetItem.itemName)
+  const sheetExact = sheetItem.itemName.trim().toLowerCase().replace(/[^a-z0-9]/g, "")
+  const sheetSupp = normalizeText(sheetItem.supplier || "")
+
+  // 1. Direct exact normalized match
+  for (const m of masterList) {
+    const mExact = m.name.trim().toLowerCase().replace(/[^a-z0-9]/g, "")
+    if (sheetExact === mExact && sheetExact.length > 2) {
+      return { master: m, score: 1.0 }
+    }
+  }
+
+  // 2. Token matching
+  const sheetTokens = sheetNorm.split(" ").filter((t) => t.length > 1)
+  if (sheetTokens.length === 0) return null
+
+  let bestMaster: Ingredient | null = null
+  let bestScore = 0
+
+  for (const m of masterList) {
+    const mNorm = normalizeText(m.name)
+    const mTokens = mNorm.split(" ").filter((t) => t.length > 1)
+    if (mTokens.length === 0) continue
+
+    let score = 0
+    if (mNorm === sheetNorm) {
+      score = 0.98
+    } else {
+      const matchingTokens = sheetTokens.filter((t) => mTokens.includes(t))
+      const overlapCount = matchingTokens.length
+
+      if (sheetTokens.length === 1 && overlapCount === 1 && sheetTokens[0].length >= 5) {
+        score = 0.85
+      } else if (overlapCount >= 2) {
+        const precision = overlapCount / sheetTokens.length
+        const recall = overlapCount / mTokens.length
+        score = (2 * precision * recall) / (precision + recall)
+      }
+    }
+
+    // Supplier bonus: if candidate has matching supplier in our system, boost score
+    if (score >= 0.5 && getSupplierFn) {
+      const sysSupp = normalizeText(getSupplierFn(m))
+      if (sysSupp && sheetSupp && (sysSupp.includes(sheetSupp) || sheetSupp.includes(sysSupp))) {
+        score = Math.min(1.0, score + 0.15)
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score
+      bestMaster = m
+    }
+  }
+
+  if (bestScore >= 0.65 && bestMaster) {
+    return { master: bestMaster, score: bestScore }
+  }
+
+  return null
+}
 
 export default function IngredientsPage() {
+  // Navigation Tabs: "master" (Ingredients Master) or "migration" (1 Nov Rate Migration)
+  const [activeTab, setActiveTab] = useState<"master" | "migration">("master")
+
   const [ingredients, setIngredients] = useState<Ingredient[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
   const [brands, setBrands] = useState<Brand[]>([])
@@ -75,6 +193,34 @@ export default function IngredientsPage() {
   const [searchTerm, setSearchTerm] = useState("")
   const [isFormOpen, setIsFormOpen] = useState(false)
   const [editingItem, setEditingItem] = useState<Ingredient | null>(null)
+
+  // ─── ID to Name & System Supplier Resolution Helpers ────────────────────
+  const getNameById = useCallback((id: string | undefined, collection: any[]): string => {
+    if (!id) return "Unknown"
+    const item = collection.find((item) => item.id === id)
+    return item?.name || "Unknown"
+  }, [])
+
+  const getMasterSupplierName = useCallback(
+    (master: Ingredient | null | undefined): string => {
+      if (!master) return "—"
+      const names: string[] = []
+      if (master.supplier1Id) {
+        const s1 = getNameById(master.supplier1Id, suppliers)
+        if (s1 && s1 !== "Unknown") names.push(s1)
+      }
+      if (master.supplier2Id) {
+        const s2 = getNameById(master.supplier2Id, suppliers)
+        if (s2 && s2 !== "Unknown" && !names.includes(s2)) names.push(s2)
+      }
+      if (master.supplier3Id) {
+        const s3 = getNameById(master.supplier3Id, suppliers)
+        if (s3 && s3 !== "Unknown" && !names.includes(s3)) names.push(s3)
+      }
+      return names.length > 0 ? names.join(", ") : "No Supplier"
+    },
+    [suppliers, getNameById]
+  )
 
   // ─── Date-Wise Price Master Modal State ─────────────────────────────────
   const [isPriceModalOpen, setIsPriceModalOpen] = useState(false)
@@ -104,12 +250,39 @@ export default function IngredientsPage() {
   // Date Simulation / Verification Inspector state
   const [simTestDate, setSimTestDate] = useState<string>(new Date().toISOString().split("T")[0])
 
+  // ─── 1 Nov Rate Sheet Migration State ─────────────────────────────────────
+  const [sheetItems] = useState<SheetRateItem[]>(NOV_2026_SHEET_ITEMS)
+  const [mappings, setMappings] = useState<Record<string, SheetItemMapping>>({})
+  const [mappingsLoading, setMappingsLoading] = useState(true)
+  const [isSavingMappings, setIsSavingMappings] = useState(false)
+
+  // Migration Filters & Controls (Default view is Pending/Unmatched)
+  const [migrationSearch, setMigrationSearch] = useState("")
+  const [statusFilter, setStatusFilter] = useState<"ALL" | "UNMATCHED" | "MATCHED" | "NO_MATCH" | "APPLIED">("UNMATCHED")
+  const [categoryFilter, setCategoryFilter] = useState<string>("ALL")
+  const [supplierFilter, setSupplierFilter] = useState<string>("ALL")
+  const [migrationPage, setMigrationPage] = useState(1)
+  const [migrationPageSize, setMigrationPageSize] = useState(25)
+  const [effectiveDateInput, setEffectiveDateInput] = useState("2026-11-01")
+  const [sessionInput, setSessionInput] = useState("01 Nov 2026 Revision")
+
+  // Manual Mapping Modal State
+  const [mappingModalItem, setMappingModalItem] = useState<SheetRateItem | null>(null)
+  const [modalCatalogSearch, setModalCatalogSearch] = useState("")
+  const [selectedMasterForModal, setSelectedMasterForModal] = useState<Ingredient | null>(null)
+  const [isModalApplying, setIsModalApplying] = useState(false)
+
+  // Bulk Apply Progress State
+  const [isApplyingBulk, setIsApplyingBulk] = useState(false)
+  const [bulkProgress, setBulkProgress] = useState<{ current: number; total: number }>({ current: 0, total: 0 })
+
   useEffect(() => {
     loadData()
   }, [])
 
   const loadData = async () => {
     try {
+      setLoading(true)
       const [
         ingredientsData,
         templatesData,
@@ -144,11 +317,700 @@ export default function IngredientsPage() {
       setSubGps(subGpsData)
       setTaxTemplates(taxTemplatesData)
       setSuppliers(suppliersData)
+
+      // Initialize or load mappings with supplier awareness
+      await loadMappingsFromStorage(ingredientsData, suppliersData)
     } catch (error) {
       console.error("Error loading data:", error)
+    } finally {
+      setLoading(false)
     }
   }
 
+  // ─── Persistence: Load & Save Mappings ──────────────────────────────────
+  const loadMappingsFromStorage = async (
+    currentIngredients: Ingredient[],
+    currentSuppliers: Supplier[]
+  ) => {
+    try {
+      setMappingsLoading(true)
+      let loaded: Record<string, SheetItemMapping> | null = null
+
+      // 1. Try loading from Firestore settings collection
+      try {
+        const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
+        const snap = await getDoc(settingsDoc)
+        if (snap.exists() && snap.data()?.mappings) {
+          loaded = snap.data().mappings
+        }
+      } catch (err) {
+        console.warn("Firestore mappings load notice:", err)
+      }
+
+      // 2. Fallback to localStorage
+      if (!loaded && typeof window !== "undefined") {
+        const saved = localStorage.getItem("nov_2026_rate_mappings")
+        if (saved) {
+          try {
+            loaded = JSON.parse(saved)
+          } catch (e) {
+            console.error(e)
+          }
+        }
+      }
+
+      const resolveSupp = (ing: Ingredient) => {
+        const s = currentSuppliers.find((x) => x.id === ing.supplier1Id)
+        return s?.name || ""
+      }
+
+      const ingMap = new Map(currentIngredients.map((i) => [i.id, i]))
+      const initialMappings: Record<string, SheetItemMapping> = {}
+
+      for (const sheetItem of NOV_2026_SHEET_ITEMS) {
+        if (loaded && loaded[sheetItem.id]) {
+          const savedM = loaded[sheetItem.id]
+          const master = savedM.masterId ? ingMap.get(savedM.masterId) : null
+          const isAlreadyApplied = master?.priceHistory?.some(
+            (h) => h.effectiveDate === "2026-11-01" && Math.abs(h.price - sheetItem.rate) < 0.01
+          )
+
+          const resolvedStatus: "MATCHED" | "UNMATCHED" | "NO_MATCH" =
+            savedM.status === "NO_MATCH"
+              ? "NO_MATCH"
+              : master || isAlreadyApplied || savedM.applied || savedM.status === "MATCHED"
+              ? "MATCHED"
+              : "UNMATCHED"
+
+          initialMappings[sheetItem.id] = {
+            ...savedM,
+            status: resolvedStatus,
+            masterId: master ? master.id : savedM.masterId,
+            masterName: master ? master.name : savedM.masterName,
+            applied: isAlreadyApplied || savedM.applied || false,
+            appliedRate: isAlreadyApplied ? sheetItem.rate : savedM.appliedRate
+          }
+        } else {
+          // Auto Match with supplier comparison
+          const match = findBestMatch(sheetItem, currentIngredients, resolveSupp)
+          if (match) {
+            const isAlreadyApplied = match.master.priceHistory?.some(
+              (h) => h.effectiveDate === "2026-11-01" && Math.abs(h.price - sheetItem.rate) < 0.01
+            )
+            initialMappings[sheetItem.id] = {
+              status: "MATCHED",
+              masterId: match.master.id,
+              masterName: match.master.name,
+              matchedBy: "auto",
+              applied: !!isAlreadyApplied,
+              appliedRate: isAlreadyApplied ? sheetItem.rate : undefined
+            }
+          } else {
+            initialMappings[sheetItem.id] = {
+              status: "UNMATCHED"
+            }
+          }
+        }
+      }
+
+      setMappings(initialMappings)
+    } finally {
+      setMappingsLoading(false)
+    }
+  }
+
+  const saveMappingsToStorage = async (mapToSave: Record<string, SheetItemMapping>) => {
+    setIsSavingMappings(true)
+    try {
+      if (typeof window !== "undefined") {
+        localStorage.setItem("nov_2026_rate_mappings", JSON.stringify(mapToSave))
+      }
+      const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
+      await setDoc(
+        settingsDoc,
+        {
+          mappings: mapToSave,
+          updatedAt: new Date().toISOString(),
+          itemCount: Object.keys(mapToSave).length
+        },
+        { merge: true }
+      )
+    } catch (err) {
+      console.warn("Could not sync mappings to Firestore:", err)
+    } finally {
+      setIsSavingMappings(false)
+    }
+  }
+
+  // ─── Re-run Auto-Matcher across All Items ───────────────────────────────
+  const handleRunAutoMatcher = () => {
+    const updated = { ...mappings }
+    let matchedCount = 0
+
+    sheetItems.forEach((sheetItem) => {
+      if (updated[sheetItem.id]?.matchedBy === "manual" || updated[sheetItem.id]?.applied) {
+        return
+      }
+
+      const match = findBestMatch(sheetItem, ingredients, (m) => getMasterSupplierName(m))
+      if (match) {
+        matchedCount++
+        updated[sheetItem.id] = {
+          ...updated[sheetItem.id],
+          status: "MATCHED",
+          masterId: match.master.id,
+          masterName: match.master.name,
+          matchedBy: "auto"
+        }
+      }
+    })
+
+    setMappings(updated)
+    saveMappingsToStorage(updated)
+    toast({
+      title: "Auto-Matcher Finished",
+      description: `Matched ${matchedCount} items automatically with high confidence.`,
+    })
+  }
+
+  // ─── Mark Item as "No Match Found" ──────────────────────────────────────
+  const handleToggleNoMatch = (sheetItem: SheetRateItem) => {
+    const current = mappings[sheetItem.id]
+    const nextStatus: "UNMATCHED" | "NO_MATCH" =
+      current?.status === "NO_MATCH" ? "UNMATCHED" : "NO_MATCH"
+
+    const updated: Record<string, SheetItemMapping> = {
+      ...mappings,
+      [sheetItem.id]: {
+        status: nextStatus,
+        masterId: undefined,
+        masterName: undefined,
+        matchedBy: undefined,
+        applied: false
+      }
+    }
+    setMappings(updated)
+    saveMappingsToStorage(updated)
+
+    toast({
+      title: nextStatus === "NO_MATCH" ? "Marked as No Match Found" : "Status Reset to Pending",
+      description: `Sheet item "${sheetItem.itemName}" has been ${
+        nextStatus === "NO_MATCH" ? "moved to No Match Found list" : "reset to pending match"
+      }.`,
+    })
+  }
+
+  // ─── Open Manual Mapping Modal ──────────────────────────────────────────
+  const openManualMappingModal = (item: SheetRateItem) => {
+    setMappingModalItem(item)
+    const currentMapping = mappings[item.id]
+
+    const initialQuery = item.itemName
+      .replace(/[^\w\s]/g, " ")
+      .split(/\s+/)
+      .slice(0, 2)
+      .join(" ")
+    setModalCatalogSearch(initialQuery)
+
+    if (currentMapping?.masterId) {
+      const existingMaster = ingredients.find((i) => i.id === currentMapping.masterId)
+      setSelectedMasterForModal(existingMaster || null)
+    } else {
+      setSelectedMasterForModal(null)
+    }
+  }
+
+  // ─── Confirm Manual Match Only (In Memory) ──────────────────────────────
+  const handleConfirmManualMatch = () => {
+    if (!mappingModalItem || !selectedMasterForModal) return
+
+    const updated: Record<string, SheetItemMapping> = {
+      ...mappings,
+      [mappingModalItem.id]: {
+        status: "MATCHED" as const,
+        masterId: selectedMasterForModal.id,
+        masterName: selectedMasterForModal.name,
+        matchedBy: "manual" as const,
+        applied: mappings[mappingModalItem.id]?.applied || false
+      }
+    }
+
+    setMappings(updated)
+    saveMappingsToStorage(updated)
+    setMappingModalItem(null)
+    setSelectedMasterForModal(null)
+
+    toast({
+      title: "Item Mapped Successfully",
+      description: `"${mappingModalItem.itemName}" moved from Pending to Matched.`,
+    })
+  }
+
+  // ─── Modal Action: Apply Final (Save Rate to DB & Move to Matched) ───────
+  const handleModalApplyFinal = async () => {
+    if (!mappingModalItem || !selectedMasterForModal) return
+
+    setIsModalApplying(true)
+    try {
+      const effectiveDateStr = effectiveDateInput || "2026-11-01"
+      const sessionStr = sessionInput || "01 Nov 2026 Revision"
+      const existingHistory = Array.isArray(selectedMasterForModal.priceHistory)
+        ? [...selectedMasterForModal.priceHistory]
+        : []
+
+      const newRecord: IngredientPriceRecord = {
+        id: `pr_nov26_${mappingModalItem.id}`,
+        effectiveDate: effectiveDateStr,
+        price: Number(mappingModalItem.rate),
+        unit: mappingModalItem.unit || selectedMasterForModal.priceUnit || selectedMasterForModal.u1 || "Kg",
+        session: sessionStr,
+        notes: `01 Nov Rate Sheet (${mappingModalItem.supplier || ""}, Cat: ${mappingModalItem.category || ""})`,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      }
+
+      const existingIdx = existingHistory.findIndex(
+        (h) => h.effectiveDate === effectiveDateStr && (h.session || "Regular") === sessionStr
+      )
+
+      let updatedHistory: IngredientPriceRecord[]
+      if (existingIdx >= 0) {
+        updatedHistory = [...existingHistory]
+        updatedHistory[existingIdx] = newRecord
+      } else {
+        updatedHistory = [...existingHistory, newRecord]
+      }
+
+      updatedHistory.sort((a, b) => (a.effectiveDate || "").localeCompare(b.effectiveDate || ""))
+
+      const todayStr = new Date().toISOString().split("T")[0]
+      const latestActive = getEffectiveIngredientPrice(
+        { ...selectedMasterForModal, priceHistory: updatedHistory },
+        todayStr >= effectiveDateStr ? todayStr : effectiveDateStr
+      )
+
+      // Strictly DO NOT update name! Only price fields
+      const updatePayload: Partial<Ingredient> = {
+        price: latestActive.price,
+        rate: latestActive.price,
+        cost: latestActive.price,
+        priceUnit: latestActive.unit,
+        priceEffectiveDate: latestActive.effectiveDate,
+        priceSession: latestActive.session || sessionStr,
+        priceHistory: updatedHistory,
+      }
+
+      await ingredientsService.update(selectedMasterForModal.id, updatePayload)
+
+      const updatedIng = { ...selectedMasterForModal, ...updatePayload }
+      setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
+
+      const newMappings: Record<string, SheetItemMapping> = {
+        ...mappings,
+        [mappingModalItem.id]: {
+          status: "MATCHED" as const,
+          masterId: selectedMasterForModal.id,
+          masterName: selectedMasterForModal.name,
+          matchedBy: "manual" as const,
+          applied: true,
+          appliedAt: new Date().toISOString(),
+          appliedRate: Number(mappingModalItem.rate)
+        }
+      }
+
+      setMappings(newMappings)
+      saveMappingsToStorage(newMappings)
+
+      toast({
+        title: "1 Nov Rate Applied & Matched! 🎉",
+        description: `"${mappingModalItem.itemName}" applied as 1 Nov rate (₹${mappingModalItem.rate}) to "${selectedMasterForModal.name}". Moved from Pending to Matched.`,
+      })
+
+      setMappingModalItem(null)
+      setSelectedMasterForModal(null)
+    } catch (err: any) {
+      console.error("Failed to apply final rate:", err)
+      toast({
+        title: "Error Applying Rate",
+        description: err.message || "Failed to update master ingredient rate.",
+        variant: "destructive"
+      })
+    } finally {
+      setIsModalApplying(false)
+    }
+  }
+
+  // ─── Apply Single November Rate to Firestore from Row ────────────────────
+  const handleApplyRateForItem = async (item: SheetRateItem) => {
+    const mapping = mappings[item.id]
+    if (!mapping || !mapping.masterId) {
+      toast({
+        title: "Cannot Apply",
+        description: "This item is not matched to a master ingredient yet.",
+        variant: "destructive"
+      })
+      return
+    }
+
+    const masterIng = ingredients.find((ing) => ing.id === mapping.masterId)
+    if (!masterIng) {
+      toast({
+        title: "Master Ingredient Not Found",
+        description: `Ingredient ID ${mapping.masterId} was not found in the database.`,
+        variant: "destructive"
+      })
+      return
+    }
+
+    try {
+      const existingHistory = Array.isArray(masterIng.priceHistory) ? [...masterIng.priceHistory] : []
+      const effectiveDateStr = effectiveDateInput || "2026-11-01"
+      const sessionStr = sessionInput || "01 Nov 2026 Revision"
+
+      const newRecord: IngredientPriceRecord = {
+        id: `pr_nov26_${item.id}`,
+        effectiveDate: effectiveDateStr,
+        price: Number(item.rate),
+        unit: item.unit || masterIng.priceUnit || masterIng.u1 || "Kg",
+        session: sessionStr,
+        notes: `01 Nov Rate Sheet (${item.supplier || ""}, Cat: ${item.category || ""})`,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      }
+
+      const existingIdx = existingHistory.findIndex(
+        (h) => h.effectiveDate === effectiveDateStr && (h.session || "Regular") === sessionStr
+      )
+
+      let updatedHistory: IngredientPriceRecord[]
+      if (existingIdx >= 0) {
+        updatedHistory = [...existingHistory]
+        updatedHistory[existingIdx] = newRecord
+      } else {
+        updatedHistory = [...existingHistory, newRecord]
+      }
+
+      updatedHistory.sort((a, b) => (a.effectiveDate || "").localeCompare(b.effectiveDate || ""))
+
+      const todayStr = new Date().toISOString().split("T")[0]
+      const latestActive = getEffectiveIngredientPrice(
+        { ...masterIng, priceHistory: updatedHistory },
+        todayStr >= effectiveDateStr ? todayStr : effectiveDateStr
+      )
+
+      // Strictly DO NOT update name! Only price fields
+      const updatePayload: Partial<Ingredient> = {
+        price: latestActive.price,
+        rate: latestActive.price,
+        cost: latestActive.price,
+        priceUnit: latestActive.unit,
+        priceEffectiveDate: latestActive.effectiveDate,
+        priceSession: latestActive.session || sessionStr,
+        priceHistory: updatedHistory,
+      }
+
+      await ingredientsService.update(masterIng.id, updatePayload)
+
+      const updatedIng = { ...masterIng, ...updatePayload }
+      setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
+
+      const newMappings: Record<string, SheetItemMapping> = {
+        ...mappings,
+        [item.id]: {
+          status: "MATCHED",
+          masterId: masterIng.id,
+          masterName: masterIng.name,
+          matchedBy: mapping.matchedBy || "manual",
+          applied: true,
+          appliedAt: new Date().toISOString(),
+          appliedRate: Number(item.rate)
+        }
+      }
+      setMappings(newMappings)
+      saveMappingsToStorage(newMappings)
+
+      toast({
+        title: "1 Nov Rate Applied! ✨",
+        description: `Updated rate ₹${item.rate}/${item.unit} for "${masterIng.name}". Moved from Pending to Matched.`,
+      })
+    } catch (err: any) {
+      console.error("Failed to apply rate:", err)
+      toast({
+        title: "Error Applying Rate",
+        description: err.message || "Failed to update ingredient rate.",
+        variant: "destructive"
+      })
+    }
+  }
+
+  // ─── Bulk Apply All Matched Rates to Firestore ──────────────────────────
+  const handleApplyAllMatchedRates = async () => {
+    const readyItems = sheetItems.filter((item) => {
+      const m = mappings[item.id]
+      return m && (m.status === "MATCHED" || !!m.masterId) && m.masterId
+    })
+
+    if (readyItems.length === 0) {
+      toast({
+        title: "No Matched Items",
+        description: "There are no matched items ready to apply.",
+        variant: "destructive"
+      })
+      return
+    }
+
+    const confirmMsg = `Apply 1 Nov 2026 rates for ${readyItems.length} matched ingredients?\n\n• Effective Date: ${effectiveDateInput || "2026-11-01"}\n• Main admin ingredient names will NOT be modified.\n• Date-wise price history will be permanently updated.`
+    if (!confirm(confirmMsg)) return
+
+    setIsApplyingBulk(true)
+    setBulkProgress({ current: 0, total: readyItems.length })
+
+    try {
+      const effectiveDateStr = effectiveDateInput || "2026-11-01"
+      const sessionStr = sessionInput || "01 Nov 2026 Revision"
+      const updatedIngredientsMap = new Map(ingredients.map((ing) => [ing.id, { ...ing }]))
+      const newMappings = { ...mappings }
+
+      const BATCH_SIZE = 40
+      for (let i = 0; i < readyItems.length; i += BATCH_SIZE) {
+        const chunk = readyItems.slice(i, i + BATCH_SIZE)
+        const batch = writeBatch(db)
+
+        for (const item of chunk) {
+          const mapping = newMappings[item.id]
+          if (!mapping || !mapping.masterId) continue
+
+          const masterIng = updatedIngredientsMap.get(mapping.masterId)
+          if (!masterIng) continue
+
+          const existingHistory = Array.isArray(masterIng.priceHistory) ? [...masterIng.priceHistory] : []
+          const newRecord: IngredientPriceRecord = {
+            id: `pr_nov26_${item.id}`,
+            effectiveDate: effectiveDateStr,
+            price: Number(item.rate),
+            unit: item.unit || masterIng.priceUnit || masterIng.u1 || "Kg",
+            session: sessionStr,
+            notes: `01 Nov Rate Sheet (${item.supplier || ""}, Cat: ${item.category || ""})`,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+
+          const existingIdx = existingHistory.findIndex(
+            (h) => h.effectiveDate === effectiveDateStr && (h.session || "Regular") === sessionStr
+          )
+
+          let updatedHistory: IngredientPriceRecord[]
+          if (existingIdx >= 0) {
+            updatedHistory = [...existingHistory]
+            updatedHistory[existingIdx] = newRecord
+          } else {
+            updatedHistory = [...existingHistory, newRecord]
+          }
+
+          updatedHistory.sort((a, b) => (a.effectiveDate || "").localeCompare(b.effectiveDate || ""))
+
+          const todayStr = new Date().toISOString().split("T")[0]
+          const latestActive = getEffectiveIngredientPrice(
+            { ...masterIng, priceHistory: updatedHistory },
+            todayStr >= effectiveDateStr ? todayStr : effectiveDateStr
+          )
+
+          const updatePayload: Record<string, any> = {
+            price: latestActive.price,
+            rate: latestActive.price,
+            cost: latestActive.price,
+            priceUnit: latestActive.unit,
+            priceEffectiveDate: latestActive.effectiveDate,
+            priceSession: latestActive.session || sessionStr,
+            priceHistory: updatedHistory,
+            updatedAt: new Date().toISOString()
+          }
+
+          const docRef = doc(db, "ingredients", masterIng.id)
+          batch.update(docRef, updatePayload)
+
+          updatedIngredientsMap.set(masterIng.id, {
+            ...masterIng,
+            ...updatePayload
+          })
+
+          newMappings[item.id] = {
+            ...mapping,
+            status: "MATCHED",
+            applied: true,
+            appliedAt: new Date().toISOString(),
+            appliedRate: Number(item.rate)
+          }
+        }
+
+        await batch.commit()
+        setBulkProgress({
+          current: Math.min(i + BATCH_SIZE, readyItems.length),
+          total: readyItems.length
+        })
+      }
+
+      setIngredients(Array.from(updatedIngredientsMap.values()))
+      setMappings(newMappings)
+      await saveMappingsToStorage(newMappings)
+
+      toast({
+        title: "Batch Migration Complete! 🎉",
+        description: `Successfully applied 1 Nov rates to ${readyItems.length} master ingredients. Moved from Pending to Matched.`,
+      })
+    } catch (err: any) {
+      console.error("Batch apply failed:", err)
+      toast({
+        title: "Batch Migration Error",
+        description: err.message || "Failed to complete batch migration.",
+        variant: "destructive"
+      })
+    } finally {
+      setIsApplyingBulk(false)
+    }
+  }
+
+  // ─── Filter & Categorization Helpers ─────────────────────────────────────
+  const categoriesList = useMemo(() => {
+    const set = new Set<string>()
+    sheetItems.forEach((item) => {
+      if (item.category) set.add(item.category)
+    })
+    return Array.from(set).sort()
+  }, [sheetItems])
+
+  const suppliersList = useMemo(() => {
+    const set = new Set<string>()
+    sheetItems.forEach((item) => {
+      if (item.supplier) set.add(item.supplier)
+    })
+    return Array.from(set).sort()
+  }, [sheetItems])
+
+  // Summary Metrics Counts
+  const metrics = useMemo(() => {
+    let matched = 0
+    let unmatched = 0
+    let noMatch = 0
+    let applied = 0
+
+    sheetItems.forEach((item) => {
+      const m = mappings[item.id]
+      const isApplied = m?.applied || false
+      const status = m?.status || "UNMATCHED"
+
+      if (status === "NO_MATCH") {
+        noMatch++
+      } else if (status === "MATCHED" || isApplied || !!m?.masterId) {
+        matched++
+      } else {
+        unmatched++
+      }
+
+      if (isApplied) {
+        applied++
+      }
+    })
+
+    return {
+      total: sheetItems.length,
+      matched,
+      unmatched,
+      noMatch,
+      applied
+    }
+  }, [sheetItems, mappings])
+
+  // Filtered Sheet Items for Table Display
+  const filteredMigrationItems = useMemo(() => {
+    return sheetItems.filter((item) => {
+      const mapping = mappings[item.id]
+      const status = mapping?.status || "UNMATCHED"
+      const isApplied = mapping?.applied || false
+      const hasMaster = !!mapping?.masterId
+
+      // Strict Filter logic:
+      // If UNMATCHED (Pending): do NOT show matched, applied, or no-match items!
+      if (statusFilter === "UNMATCHED") {
+        if (status === "MATCHED" || isApplied || hasMaster || status === "NO_MATCH") {
+          return false
+        }
+      } else if (statusFilter === "MATCHED") {
+        if (status !== "MATCHED" && !isApplied && !hasMaster) {
+          return false
+        }
+      } else if (statusFilter === "NO_MATCH") {
+        if (status !== "NO_MATCH") return false
+      } else if (statusFilter === "APPLIED") {
+        if (!isApplied) return false
+      }
+
+      // Category Filter
+      if (categoryFilter !== "ALL" && item.category !== categoryFilter) return false
+
+      // Supplier Filter
+      if (supplierFilter !== "ALL" && item.supplier !== supplierFilter) return false
+
+      // Search Query
+      if (migrationSearch.trim()) {
+        const q = migrationSearch.toLowerCase().trim()
+        const matchName = item.itemName.toLowerCase().includes(q)
+        const matchCat = (item.category || "").toLowerCase().includes(q)
+        const matchSupp = (item.supplier || "").toLowerCase().includes(q)
+        const matchSno = item.sNo ? String(item.sNo).includes(q) : false
+        const matchMaster = (mapping?.masterName || "").toLowerCase().includes(q)
+        const masterIng = mapping?.masterId ? ingredients.find((i) => i.id === mapping.masterId) : null
+        const matchMasterSupplier = masterIng ? getMasterSupplierName(masterIng).toLowerCase().includes(q) : false
+
+        if (!matchName && !matchCat && !matchSupp && !matchSno && !matchMaster && !matchMasterSupplier) {
+          return false
+        }
+      }
+
+      return true
+    })
+  }, [sheetItems, mappings, statusFilter, categoryFilter, supplierFilter, migrationSearch, ingredients, getMasterSupplierName])
+
+  // Pagination for Migration View
+  const migrationTotalPages = Math.ceil(filteredMigrationItems.length / migrationPageSize) || 1
+  const paginatedMigrationItems = useMemo(() => {
+    const start = (migrationPage - 1) * migrationPageSize
+    return filteredMigrationItems.slice(start, start + migrationPageSize)
+  }, [filteredMigrationItems, migrationPage, migrationPageSize])
+
+  useEffect(() => {
+    setMigrationPage(1)
+  }, [migrationSearch, statusFilter, categoryFilter, supplierFilter, migrationPageSize])
+
+  // Filtered Master Catalog for Manual Modal Picker (searches Name, HSN, Packing, AND System Supplier)
+  const modalFilteredMasterIngredients = useMemo(() => {
+    if (!modalCatalogSearch.trim()) {
+      if (mappingModalItem?.supplier) {
+        const sheetSuppNorm = mappingModalItem.supplier.toLowerCase().trim()
+        const supplierMatches = ingredients.filter((ing) => {
+          const s = getMasterSupplierName(ing).toLowerCase()
+          return s && s !== "no supplier" && (s.includes(sheetSuppNorm) || sheetSuppNorm.includes(s))
+        })
+        if (supplierMatches.length > 0) {
+          return supplierMatches.slice(0, 50)
+        }
+      }
+      return ingredients.slice(0, 30)
+    }
+
+    const q = modalCatalogSearch.toLowerCase().trim()
+    return ingredients
+      .filter((ing) => {
+        const nameMatch = ing.name.toLowerCase().includes(q)
+        const hsnMatch = (ing.hsn || "").toLowerCase().includes(q)
+        const packingMatch = (ing.packing || "").toLowerCase().includes(q)
+        const supplierMatch = getMasterSupplierName(ing).toLowerCase().includes(q)
+        return nameMatch || hsnMatch || packingMatch || supplierMatch
+      })
+      .slice(0, 60)
+  }, [ingredients, modalCatalogSearch, mappingModalItem, getMasterSupplierName])
+
+  // ─── Existing Master CRUD Operations ─────────────────────────────────────
   const handleAdd = async (data: Omit<Ingredient, "id">) => {
     setLoading(true)
     try {
@@ -195,7 +1057,7 @@ export default function IngredientsPage() {
     setIsFormOpen(true)
   }
 
-  // ─── Open Quick Edit for Default Static Rate ────────────────────────────
+  // ─── Default Static Rate Quick-Edit ──────────────────────────────────────
   const openDefaultRateEdit = (ingredient: Ingredient) => {
     setSelectedIngredientForDefaultRate(ingredient)
     const eff = getEffectiveIngredientPrice(ingredient)
@@ -225,7 +1087,7 @@ export default function IngredientsPage() {
       await ingredientsService.update(selectedIngredientForDefaultRate.id, updatePayload)
 
       const updatedIng = { ...selectedIngredientForDefaultRate, ...updatePayload }
-      setIngredients(prev => prev.map(ing => (ing.id === updatedIng.id ? updatedIng : ing)))
+      setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
       if (selectedIngredientForPrice?.id === updatedIng.id) {
         setSelectedIngredientForPrice(updatedIng)
       }
@@ -238,7 +1100,7 @@ export default function IngredientsPage() {
     }
   }
 
-  // ─── Open Date-Wise Price Master Modal ──────────────────────────────────
+  // ─── Date-Wise Price Master Modal Operations ─────────────────────────────
   const openPriceModal = (ingredient: Ingredient) => {
     setSelectedIngredientForPrice(ingredient)
     const eff = getEffectiveIngredientPrice(ingredient)
@@ -253,7 +1115,6 @@ export default function IngredientsPage() {
     setIsPriceModalOpen(true)
   }
 
-  // ─── Save New Price Revision ────────────────────────────────────────────
   const handleSavePriceRevision = async () => {
     if (!selectedIngredientForPrice) return
     const numericPrice = parseFloat(String(priceFormData.price))
@@ -283,9 +1144,10 @@ export default function IngredientsPage() {
         ? [...selectedIngredientForPrice.priceHistory]
         : []
 
-      // If record for same effectiveDate and same session already exists, update it, else append
       const existingIdx = existingHistory.findIndex(
-        h => h.effectiveDate === newRecord.effectiveDate && (h.session || "Regular") === (newRecord.session || "Regular")
+        (h) =>
+          h.effectiveDate === newRecord.effectiveDate &&
+          (h.session || "Regular") === (newRecord.session || "Regular")
       )
 
       let updatedHistory: IngredientPriceRecord[]
@@ -296,7 +1158,6 @@ export default function IngredientsPage() {
         updatedHistory = [...existingHistory, newRecord]
       }
 
-      // Sort chronological ascending
       updatedHistory.sort((a, b) => (a.effectiveDate || "").localeCompare(b.effectiveDate || ""))
 
       const todayStr = new Date().toISOString().split("T")[0]
@@ -317,12 +1178,11 @@ export default function IngredientsPage() {
 
       await ingredientsService.update(selectedIngredientForPrice.id, updatePayload)
 
-      // Update state
       const updatedIng = { ...selectedIngredientForPrice, ...updatePayload }
       setSelectedIngredientForPrice(updatedIng)
-      setIngredients(prev => prev.map(ing => (ing.id === updatedIng.id ? updatedIng : ing)))
+      setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
 
-      setPriceFormData(prev => ({
+      setPriceFormData((prev) => ({
         ...prev,
         price: "",
         notes: "",
@@ -336,10 +1196,14 @@ export default function IngredientsPage() {
     }
   }
 
-  // ─── Delete Historical Price Revision ───────────────────────────────────
   const handleDeletePriceRevision = async (recordToDelete: IngredientPriceRecord) => {
     if (!selectedIngredientForPrice) return
-    if (!confirm(`Delete rate revision for ${recordToDelete.effectiveDate} (₹${recordToDelete.price}/${recordToDelete.unit})?`)) return
+    if (
+      !confirm(
+        `Delete rate revision for ${recordToDelete.effectiveDate} (₹${recordToDelete.price}/${recordToDelete.unit})?`
+      )
+    )
+      return
 
     setIsSavingPrice(true)
     try {
@@ -348,7 +1212,7 @@ export default function IngredientsPage() {
         : []
 
       const updatedHistory = existingHistory.filter(
-        h =>
+        (h) =>
           !(
             h.effectiveDate === recordToDelete.effectiveDate &&
             h.price === recordToDelete.price &&
@@ -376,7 +1240,7 @@ export default function IngredientsPage() {
 
       const updatedIng = { ...selectedIngredientForPrice, ...updatePayload }
       setSelectedIngredientForPrice(updatedIng)
-      setIngredients(prev => prev.map(ing => (ing.id === updatedIng.id ? updatedIng : ing)))
+      setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
     } catch (err) {
       console.error("Failed to delete price revision:", err)
       alert("Error removing price record.")
@@ -385,16 +1249,12 @@ export default function IngredientsPage() {
     }
   }
 
-  const getNameById = (id: string, collection: any[]) => {
-    const item = collection.find((item) => item.id === id)
-    return item?.name || "Unknown"
-  }
-
   const filteredIngredients = ingredients.filter((ingredient) =>
-    Object.values(ingredient).some((value) => String(value).toLowerCase().includes(searchTerm.toLowerCase()))
+    Object.values(ingredient).some((value) =>
+      String(value).toLowerCase().includes(searchTerm.toLowerCase())
+    )
   )
 
-  // Simulation test result for the currently inspected ingredient
   const simulatedPriceResult = useMemo(() => {
     if (!selectedIngredientForPrice) return null
     return getEffectiveIngredientPrice(selectedIngredientForPrice, simTestDate)
@@ -402,221 +1262,1180 @@ export default function IngredientsPage() {
 
   return (
     <div className="space-y-6">
-      <Card>
-        <CardHeader>
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <span>Ingredients Master</span>
-                <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200">
-                  Date-Wise Price Master Active
+      {/* ─── Top Level Tab Navigation ────────────────────────────────────────── */}
+      <Tabs
+        value={activeTab}
+        onValueChange={(val) => setActiveTab(val as "master" | "migration")}
+        className="space-y-6"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b pb-4">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900 flex items-center gap-2.5">
+              <span>Ingredients & Pricing Engine</span>
+              <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-300 font-bold">
+                Live
+              </Badge>
+            </h1>
+            <p className="text-sm text-slate-500 mt-1">
+              Manage core master ingredients, historical day-wise pricing, and synchronize monthly vendor rate sheets.
+            </p>
+          </div>
+
+          <TabsList className="grid w-full sm:w-auto grid-cols-2 h-11 p-1 bg-slate-100 rounded-lg">
+            <TabsTrigger
+              value="master"
+              className="text-xs sm:text-sm font-semibold flex items-center gap-2 data-[state=active]:bg-white data-[state=active]:text-slate-900 shadow-2xs"
+            >
+              <Layers className="h-4 w-4" />
+              <span>Ingredients Master</span>
+              <Badge variant="secondary" className="text-[11px] px-2 py-0.5 ml-1">
+                {ingredients.length}
+              </Badge>
+            </TabsTrigger>
+            <TabsTrigger
+              value="migration"
+              className="text-xs sm:text-sm font-semibold flex items-center gap-2 data-[state=active]:bg-white data-[state=active]:text-emerald-800 shadow-2xs"
+            >
+              <Sparkles className="h-4 w-4 text-emerald-600" />
+              <span>1 Nov Rate Migration</span>
+              {metrics.unmatched > 0 ? (
+                <Badge className="bg-amber-500 hover:bg-amber-600 text-white text-[11px] px-2 py-0.5 ml-1">
+                  {metrics.unmatched} Pending
                 </Badge>
-              </CardTitle>
-              <CardDescription>
-                Manage ingredients with full date-wise and session-wise historical price tracking for accurate day dispatch cost calculation.
-              </CardDescription>
-            </div>
-            <Button onClick={openAddForm}>
-              <Plus className="mr-2 h-4 w-4" />
-              Add Ingredient
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="flex items-center space-x-2 mb-4">
-            <Search className="h-4 w-4 text-gray-400" />
-            <Input
-              placeholder="Search ingredients by name, HSN, brand, type..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="max-w-sm"
-            />
-          </div>
+              ) : (
+                <Badge className="bg-emerald-600 text-white text-[11px] px-2 py-0.5 ml-1">
+                  All Matched ({metrics.matched})
+                </Badge>
+              )}
+            </TabsTrigger>
+          </TabsList>
+        </div>
 
-          <div className="rounded-md border overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>HSN</TableHead>
-                  <TableHead>Name</TableHead>
-                  <TableHead className="min-w-[200px]">Rate / Price (₹)</TableHead>
-                  <TableHead>Template</TableHead>
-                  <TableHead>Brand</TableHead>
-                  <TableHead>Sub Brand</TableHead>
-                  <TableHead>GP</TableHead>
-                  <TableHead>Sub GP</TableHead>
-                  <TableHead>Type</TableHead>
-                  <TableHead>Default</TableHead>
-                  <TableHead>Packing</TableHead>
-                  <TableHead>Default Supplier</TableHead>
-                  <TableHead>Frequency</TableHead>
-                  <TableHead className="w-[120px]">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredIngredients.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={14} className="text-center py-8">
-                      No ingredients found.
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  filteredIngredients.map((ingredient) => {
-                    const effectivePrice = getEffectiveIngredientPrice(ingredient)
-                    const historyCount = Array.isArray(ingredient.priceHistory) ? ingredient.priceHistory.length : 0
+        {/* ═══════════════════════════════════════════════════════════════════════
+            TAB 1: INGREDIENTS MASTER DIRECTORY
+        ═══════════════════════════════════════════════════════════════════════ */}
+        <TabsContent value="master" className="space-y-6 mt-0">
+          <Card>
+            <CardHeader>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <CardTitle className="flex items-center gap-2">
+                    <span>Master Ingredients Catalog</span>
+                    <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200">
+                      Date-Wise Engine Active
+                    </Badge>
+                  </CardTitle>
+                  <CardDescription>
+                    All items retain protected names. Each ingredient tracks its default static rate plus full historical day revisions.
+                  </CardDescription>
+                </div>
+                <Button onClick={openAddForm} className="bg-slate-900 hover:bg-slate-800 text-white">
+                  <Plus className="mr-2 h-4 w-4" />
+                  Add Ingredient
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <div className="flex items-center space-x-2 mb-4">
+                <Search className="h-4 w-4 text-gray-400" />
+                <Input
+                  placeholder="Search master ingredients by name, HSN, brand, type, supplier..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  className="max-w-sm"
+                />
+              </div>
 
-                    return (
-                      <TableRow key={ingredient.id} className="hover:bg-slate-50/50">
-                        <TableCell className="font-mono text-xs">{ingredient.hsn}</TableCell>
-                        <TableCell className="font-medium text-foreground">
-                          <div>
-                            <span>{ingredient.name}</span>
-                            {ingredient.variantName && (
-                              <span className="block text-xs text-muted-foreground">{ingredient.variantName}</span>
-                            )}
-                          </div>
-                        </TableCell>
-
-                        {/* Rate / Price Column: Bold Numeric Rate Display */}
-                        <TableCell className="min-w-[200px]">
-                          {(() => {
-                            const eff = getEffectiveIngredientPrice(ingredient)
-                            const defaultPrice = eff.defaultPrice || 0
-                            const activePrice = eff.price || defaultPrice || 0
-                            const unit = eff.unit || ingredient.priceUnit || ingredient.rateUnit || ingredient.u1 || "Kg"
-                            const historyCount = Array.isArray(ingredient.priceHistory) ? ingredient.priceHistory.length : 0
-                            const hasDynamic = eff.hasDynamicDateRate && historyCount > 0
-
-                            return (
-                              <div className="space-y-1.5 py-1">
-                                {/* 1. Prominent Numeric Rate Badge / Pill (Clickable to Edit) */}
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => openDefaultRateEdit(ingredient)}
-                                    className="group inline-flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 border-2 border-emerald-300 hover:border-emerald-500 rounded-md px-2.5 py-1 transition-all cursor-pointer shadow-2xs"
-                                    title="Click to change Rate"
-                                  >
-                                    <span className="text-base font-black text-emerald-800">
-                                      ₹{activePrice.toFixed(2)}
-                                    </span>
-                                    <span className="text-xs font-bold text-emerald-950">
-                                      / {unit}
-                                    </span>
-                                    <Edit className="h-3 w-3 text-emerald-600 group-hover:text-emerald-800 ml-0.5" />
-                                  </button>
-
-                                  {hasDynamic ? (
-                                    <Badge className="text-[10px] px-1.5 py-0.5 bg-blue-600 hover:bg-blue-700 text-white font-bold">
-                                      Dynamic Active
-                                    </Badge>
-                                  ) : (
-                                    <Badge variant="outline" className="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-700 border-slate-300 font-semibold">
-                                      Default Rate
-                                    </Badge>
-                                  )}
-                                </div>
-
-                                {/* 2. Clear Breakdown: Default vs Dynamic */}
-                                <div className="text-[11px] text-slate-600 space-y-0.5">
-                                  {hasDynamic ? (
-                                    <>
-                                      <div className="flex items-center gap-1">
-                                        <span className="text-muted-foreground">Default Rate:</span>
-                                        <button
-                                          type="button"
-                                          onClick={() => openDefaultRateEdit(ingredient)}
-                                          className="font-bold text-slate-800 hover:text-emerald-700 underline cursor-pointer"
-                                        >
-                                          ₹{defaultPrice.toFixed(2)}
-                                        </button>
-                                      </div>
-                                      <div className="flex items-center gap-1 text-blue-700 font-medium">
-                                        <span>Date-Wise Rate:</span>
-                                        <strong className="font-bold">₹{eff.price.toFixed(2)}</strong>
-                                        <span className="text-[10px] text-slate-400">({eff.effectiveDate})</span>
-                                      </div>
-                                    </>
-                                  ) : (
-                                    <div className="text-[11px] text-muted-foreground flex items-center gap-1">
-                                      <span>Rate applied in dispatch calculations</span>
-                                    </div>
-                                  )}
-                                </div>
-
-                                {/* 3. Action Links */}
-                                <div className="flex items-center gap-2 pt-0.5 text-[11px]">
-                                  <button
-                                    type="button"
-                                    onClick={() => openDefaultRateEdit(ingredient)}
-                                    className="text-emerald-700 hover:text-emerald-900 hover:underline font-semibold flex items-center gap-0.5 cursor-pointer"
-                                  >
-                                    <Edit className="h-2.5 w-2.5" />
-                                    Edit Rate
-                                  </button>
-                                  <span className="text-slate-300">&bull;</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => openPriceModal(ingredient)}
-                                    className="text-blue-600 hover:text-blue-800 hover:underline font-medium flex items-center gap-0.5 cursor-pointer"
-                                  >
-                                    <History className="h-2.5 w-2.5" />
-                                    {hasDynamic ? `${historyCount} Date Revisions` : "+ Date Revision"}
-                                  </button>
-                                </div>
-                              </div>
-                            )
-                          })()}
-                        </TableCell>
-
-                        <TableCell>{getNameById(ingredient.templateId, templates)}</TableCell>
-                        <TableCell>{getNameById(ingredient.brandId, brands)}</TableCell>
-                        <TableCell>{getNameById(ingredient.subBrandId, subBrands)}</TableCell>
-                        <TableCell>{getNameById(ingredient.gpId, gps)}</TableCell>
-                        <TableCell>{getNameById(ingredient.subGpId, subGps)}</TableCell>
-                        <TableCell>{getNameById(ingredient.typeId, types)}</TableCell>
-                        <TableCell>{getNameById(ingredient.defaultId, defaults)}</TableCell>
-                        <TableCell>{ingredient.packing}</TableCell>
-                        <TableCell>{getNameById(ingredient.supplier1Id, suppliers)}</TableCell>
-                        <TableCell>
-                          <span
-                            className={`px-2 py-1 rounded-full text-xs ${
-                              ingredient.frequency === "daily"
-                                ? "bg-green-100 text-green-800"
-                                : "bg-blue-100 text-blue-800"
-                            }`}
-                          >
-                            {ingredient.frequency}
-                          </span>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex items-center space-x-1">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => openPriceModal(ingredient)}
-                              title="Manage Date-Wise Price History"
-                              className="h-8 w-8 p-0 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
-                            >
-                              <IndianRupee className="h-4 w-4" />
-                            </Button>
-                            <Button variant="ghost" size="sm" onClick={() => openEditForm(ingredient)} className="h-8 w-8 p-0">
-                              <Edit className="h-4 w-4" />
-                            </Button>
-                            <Button variant="ghost" size="sm" onClick={() => handleDelete(ingredient.id)} className="h-8 w-8 p-0 text-red-500 hover:text-red-700">
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
-                          </div>
+              <div className="rounded-md border overflow-x-auto">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-slate-50/70">
+                      <TableHead>HSN</TableHead>
+                      <TableHead>Name</TableHead>
+                      <TableHead className="min-w-[200px]">Rate / Price (₹)</TableHead>
+                      <TableHead>Template</TableHead>
+                      <TableHead>Brand</TableHead>
+                      <TableHead>Sub Brand</TableHead>
+                      <TableHead>GP</TableHead>
+                      <TableHead>Sub GP</TableHead>
+                      <TableHead>Type</TableHead>
+                      <TableHead>Default</TableHead>
+                      <TableHead>Packing</TableHead>
+                      <TableHead>Default Supplier</TableHead>
+                      <TableHead>Frequency</TableHead>
+                      <TableHead className="w-[120px]">Actions</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredIngredients.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={14} className="text-center py-8 text-muted-foreground">
+                          {loading ? "Loading ingredients..." : "No ingredients found."}
                         </TableCell>
                       </TableRow>
-                    )
-                  })
-                )}
-              </TableBody>
-            </Table>
+                    ) : (
+                      filteredIngredients.map((ingredient) => {
+                        const historyCount = Array.isArray(ingredient.priceHistory)
+                          ? ingredient.priceHistory.length
+                          : 0
+
+                        return (
+                          <TableRow key={ingredient.id} className="hover:bg-slate-50/50">
+                            <TableCell className="font-mono text-xs">{ingredient.hsn || "—"}</TableCell>
+                            <TableCell className="font-medium text-foreground">
+                              <div>
+                                <span>{ingredient.name}</span>
+                                {ingredient.variantName && (
+                                  <span className="block text-xs text-muted-foreground">{ingredient.variantName}</span>
+                                )}
+                              </div>
+                            </TableCell>
+
+                            {/* Rate Display Column */}
+                            <TableCell className="min-w-[200px]">
+                              {(() => {
+                                const eff = getEffectiveIngredientPrice(ingredient)
+                                const defaultPrice = eff.defaultPrice || 0
+                                const activePrice = eff.price || defaultPrice || 0
+                                const unit =
+                                  eff.unit || ingredient.priceUnit || ingredient.rateUnit || ingredient.u1 || "Kg"
+                                const hasDynamic = eff.hasDynamicDateRate && historyCount > 0
+
+                                return (
+                                  <div className="space-y-1.5 py-1">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <button
+                                        type="button"
+                                        onClick={() => openDefaultRateEdit(ingredient)}
+                                        className="group inline-flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 border-2 border-emerald-300 hover:border-emerald-500 rounded-md px-2.5 py-1 transition-all cursor-pointer shadow-2xs"
+                                        title="Click to edit default rate"
+                                      >
+                                        <span className="text-base font-black text-emerald-800">
+                                          ₹{activePrice.toFixed(2)}
+                                        </span>
+                                        <span className="text-xs font-bold text-emerald-950">
+                                          / {unit}
+                                        </span>
+                                        <Edit className="h-3 w-3 text-emerald-600 group-hover:text-emerald-800 ml-0.5" />
+                                      </button>
+
+                                      {hasDynamic ? (
+                                        <Badge className="text-[10px] px-1.5 py-0.5 bg-blue-600 hover:bg-blue-700 text-white font-bold">
+                                          Dynamic Active
+                                        </Badge>
+                                      ) : (
+                                        <Badge
+                                          variant="outline"
+                                          className="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-700 border-slate-300 font-semibold"
+                                        >
+                                          Default Rate
+                                        </Badge>
+                                      )}
+                                    </div>
+
+                                    <div className="text-[11px] text-slate-600 space-y-0.5">
+                                      {hasDynamic ? (
+                                        <>
+                                          <div className="flex items-center gap-1">
+                                            <span className="text-muted-foreground">Default Rate:</span>
+                                            <button
+                                              type="button"
+                                              onClick={() => openDefaultRateEdit(ingredient)}
+                                              className="font-bold text-slate-800 hover:text-emerald-700 underline cursor-pointer"
+                                            >
+                                              ₹{defaultPrice.toFixed(2)}
+                                            </button>
+                                          </div>
+                                          <div className="flex items-center gap-1 text-blue-700 font-medium">
+                                            <span>Date-Wise Rate:</span>
+                                            <strong className="font-bold">₹{eff.price.toFixed(2)}</strong>
+                                            <span className="text-[10px] text-slate-400">({eff.effectiveDate})</span>
+                                          </div>
+                                        </>
+                                      ) : (
+                                        <div className="text-[11px] text-muted-foreground flex items-center gap-1">
+                                          <span>Rate applied in dispatch calculations</span>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    <div className="flex items-center gap-2 pt-0.5 text-[11px]">
+                                      <button
+                                        type="button"
+                                        onClick={() => openDefaultRateEdit(ingredient)}
+                                        className="text-emerald-700 hover:text-emerald-900 hover:underline font-semibold flex items-center gap-0.5 cursor-pointer"
+                                      >
+                                        <Edit className="h-2.5 w-2.5" />
+                                        Edit Rate
+                                      </button>
+                                      <span className="text-slate-300">&bull;</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => openPriceModal(ingredient)}
+                                        className="text-blue-600 hover:text-blue-800 hover:underline font-medium flex items-center gap-0.5 cursor-pointer"
+                                      >
+                                        <History className="h-2.5 w-2.5" />
+                                        {hasDynamic ? `${historyCount} Date Revisions` : "+ Date Revision"}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )
+                              })()}
+                            </TableCell>
+
+                            <TableCell>{getNameById(ingredient.templateId, templates)}</TableCell>
+                            <TableCell>{getNameById(ingredient.brandId, brands)}</TableCell>
+                            <TableCell>{getNameById(ingredient.subBrandId, subBrands)}</TableCell>
+                            <TableCell>{getNameById(ingredient.gpId, gps)}</TableCell>
+                            <TableCell>{getNameById(ingredient.subGpId, subGps)}</TableCell>
+                            <TableCell>{getNameById(ingredient.typeId, types)}</TableCell>
+                            <TableCell>{getNameById(ingredient.defaultId, defaults)}</TableCell>
+                            <TableCell>{ingredient.packing || "—"}</TableCell>
+                            <TableCell>
+                              <div className="flex items-center gap-1 text-xs">
+                                <Building2 className="h-3.5 w-3.5 text-slate-400" />
+                                <span>{getNameById(ingredient.supplier1Id, suppliers)}</span>
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <span
+                                className={`px-2 py-1 rounded-full text-xs ${
+                                  ingredient.frequency === "daily"
+                                    ? "bg-green-100 text-green-800"
+                                    : "bg-blue-100 text-blue-800"
+                                }`}
+                              >
+                                {ingredient.frequency}
+                              </span>
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex items-center space-x-1">
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => openPriceModal(ingredient)}
+                                  title="Manage Date-Wise Price History"
+                                  className="h-8 w-8 p-0 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
+                                >
+                                  <IndianRupee className="h-4 w-4" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => openEditForm(ingredient)}
+                                  className="h-8 w-8 p-0"
+                                >
+                                  <Edit className="h-4 w-4" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => handleDelete(ingredient.id)}
+                                  className="h-8 w-8 p-0 text-red-500 hover:text-red-700"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </Button>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        )
+                      })
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* ═══════════════════════════════════════════════════════════════════════
+            TAB 2: 1 NOV RATE MIGRATION & MATCHING ENGINE
+        ═══════════════════════════════════════════════════════════════════════ */}
+        <TabsContent value="migration" className="space-y-6 mt-0">
+          {/* Safety & Identity Guarantee Banner */}
+          <div className="bg-gradient-to-r from-emerald-50 via-teal-50 to-blue-50 border-2 border-emerald-300 rounded-xl p-4 shadow-2xs">
+            <div className="flex items-start gap-3">
+              <div className="bg-emerald-600 text-white rounded-lg p-2 shrink-0">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div className="flex-1">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <h3 className="text-base font-bold text-emerald-950 flex items-center gap-2">
+                    <span>1 Nov Rate Migration & Matching Tool</span>
+                    <Badge className="bg-emerald-600 text-white text-xs">01 Nov Sheet Active</Badge>
+                  </h3>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleRunAutoMatcher}
+                      disabled={mappingsLoading || isApplyingBulk}
+                      className="h-8 text-xs font-semibold bg-white border-emerald-300 hover:bg-emerald-100/60 text-emerald-800"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 mr-1 text-emerald-600" />
+                      Auto-Match All
+                    </Button>
+                    <Button
+                      size="sm"
+                      onClick={handleApplyAllMatchedRates}
+                      disabled={isApplyingBulk || metrics.matched === 0}
+                      className="h-8 text-xs font-bold bg-emerald-700 hover:bg-emerald-800 text-white shadow-xs"
+                    >
+                      {isApplyingBulk ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                          Applying ({bulkProgress.current}/{bulkProgress.total})
+                        </>
+                      ) : (
+                        <>
+                          <CheckCheck className="h-3.5 w-3.5 mr-1" />
+                          Apply All Matched Rates ({metrics.matched})
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                </div>
+                <p className="text-xs text-slate-700 mt-1 leading-relaxed">
+                  <strong className="text-emerald-900 font-semibold">Master Name Protection Active: </strong>
+                  Your main admin ingredient names are 100% protected and will <u>never</u> be modified or renamed. Matching an item only registers the vendor's November rate as a date-wise price revision effective <strong>01 Nov 2026 (2026-11-01)</strong>. Once applied, items automatically move from <strong>Pending</strong> to <strong>Matched</strong>.
+                </p>
+              </div>
+            </div>
+
+            {/* Bulk progress indicator if running */}
+            {isApplyingBulk && (
+              <div className="mt-3 pt-3 border-t border-emerald-200 space-y-1.5">
+                <div className="flex justify-between text-xs font-semibold text-emerald-900">
+                  <span>Updating master ingredient rates in Firestore...</span>
+                  <span>{Math.round((bulkProgress.current / (bulkProgress.total || 1)) * 100)}%</span>
+                </div>
+                <Progress
+                  value={Math.round((bulkProgress.current / (bulkProgress.total || 1)) * 100)}
+                  className="h-2 bg-emerald-100"
+                />
+              </div>
+            )}
           </div>
-        </CardContent>
-      </Card>
+
+          {/* Metric KPI Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <Card
+              className={`cursor-pointer transition-all border-2 ${
+                statusFilter === "ALL" ? "border-slate-800 bg-slate-50" : "hover:border-slate-300"
+              }`}
+              onClick={() => setStatusFilter("ALL")}
+            >
+              <CardContent className="p-3.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">
+                  Total Sheet Items
+                </span>
+                <div className="text-2xl font-black text-slate-900 mt-1">{metrics.total}</div>
+                <span className="text-[11px] text-slate-500">01 Nov sheet items</span>
+              </CardContent>
+            </Card>
+
+            <Card
+              className={`cursor-pointer transition-all border-2 ${
+                statusFilter === "UNMATCHED" ? "border-amber-500 bg-amber-50/50" : "hover:border-amber-300"
+              }`}
+              onClick={() => setStatusFilter("UNMATCHED")}
+            >
+              <CardContent className="p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 block">
+                    Pending Review
+                  </span>
+                  <Badge variant="outline" className="bg-amber-100 text-amber-800 border-amber-300 text-[10px] px-1.5 font-bold">
+                    Needs Action
+                  </Badge>
+                </div>
+                <div className="text-2xl font-black text-amber-700 mt-1">{metrics.unmatched}</div>
+                <span className="text-[11px] text-amber-600 font-medium">Pending match or apply</span>
+              </CardContent>
+            </Card>
+
+            <Card
+              className={`cursor-pointer transition-all border-2 ${
+                statusFilter === "MATCHED" ? "border-emerald-600 bg-emerald-50/50" : "hover:border-emerald-300"
+              }`}
+              onClick={() => setStatusFilter("MATCHED")}
+            >
+              <CardContent className="p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800 block">
+                    Matched Items
+                  </span>
+                  <Badge className="bg-emerald-600 text-white text-[10px] px-1.5 font-bold">
+                    Completed
+                  </Badge>
+                </div>
+                <div className="text-2xl font-black text-emerald-700 mt-1">{metrics.matched}</div>
+                <span className="text-[11px] text-emerald-700">Matched to master</span>
+              </CardContent>
+            </Card>
+
+            <Card
+              className={`cursor-pointer transition-all border-2 ${
+                statusFilter === "NO_MATCH" ? "border-rose-400 bg-rose-50/50" : "hover:border-rose-300"
+              }`}
+              onClick={() => setStatusFilter("NO_MATCH")}
+            >
+              <CardContent className="p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700 block">
+                    No Match Found
+                  </span>
+                  <Badge variant="outline" className="bg-rose-100 text-rose-800 border-rose-300 text-[10px] px-1.5">
+                    New Items
+                  </Badge>
+                </div>
+                <div className="text-2xl font-black text-rose-700 mt-1">{metrics.noMatch}</div>
+                <span className="text-[11px] text-rose-600">Not in master database</span>
+              </CardContent>
+            </Card>
+
+            <Card
+              className={`cursor-pointer transition-all border-2 ${
+                statusFilter === "APPLIED" ? "border-blue-600 bg-blue-50/50" : "hover:border-blue-300"
+              }`}
+              onClick={() => setStatusFilter("APPLIED")}
+            >
+              <CardContent className="p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700 block">
+                    Applied to Master
+                  </span>
+                  <CheckCircle2 className="h-4 w-4 text-blue-600" />
+                </div>
+                <div className="text-2xl font-black text-blue-700 mt-1">{metrics.applied}</div>
+                <span className="text-[11px] text-blue-600">Active in price history</span>
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Search, Filter & Configuration Toolbar */}
+          <Card>
+            <CardContent className="p-4 space-y-3">
+              <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+                {/* Search Bar */}
+                <div className="relative flex-1">
+                  <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                  <Input
+                    placeholder="Search sheet item, vendor, category, S.No, master ingredient, or system supplier..."
+                    value={migrationSearch}
+                    onChange={(e) => setMigrationSearch(e.target.value)}
+                    className="pl-9 h-9 text-xs"
+                  />
+                  {migrationSearch && (
+                    <button
+                      onClick={() => setMigrationSearch("")}
+                      className="absolute right-2.5 top-2.5 text-xs text-slate-400 hover:text-slate-700"
+                    >
+                      &times;
+                    </button>
+                  )}
+                </div>
+
+                {/* Category Dropdown Filter */}
+                <div className="w-full sm:w-48">
+                  <select
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    className="w-full h-9 rounded-md border border-input bg-white px-3 py-1 text-xs shadow-2xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <option value="ALL">All Categories ({categoriesList.length})</option>
+                    {categoriesList.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Supplier Dropdown Filter */}
+                <div className="w-full sm:w-48">
+                  <select
+                    value={supplierFilter}
+                    onChange={(e) => setSupplierFilter(e.target.value)}
+                    className="w-full h-9 rounded-md border border-input bg-white px-3 py-1 text-xs shadow-2xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <option value="ALL">All Suppliers ({suppliersList.length})</option>
+                    {suppliersList.map((supp) => (
+                      <option key={supp} value={supp}>
+                        {supp}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Effective Date Config */}
+                <div className="flex items-center gap-1.5 shrink-0 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1">
+                  <Calendar className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                  <span className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">Effective:</span>
+                  <Input
+                    type="date"
+                    value={effectiveDateInput}
+                    onChange={(e) => setEffectiveDateInput(e.target.value)}
+                    className="h-7 text-xs w-32 border-0 bg-transparent p-0 font-bold focus-visible:ring-0"
+                  />
+                </div>
+              </div>
+
+              {/* Status Filter Tabs / Pills */}
+              <div className="flex items-center justify-between border-t pt-3 flex-wrap gap-2 text-xs">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-slate-500 font-medium mr-1 flex items-center gap-1">
+                    <Filter className="h-3.5 w-3.5" /> Filter view:
+                  </span>
+                  <Button
+                    variant={statusFilter === "UNMATCHED" ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setStatusFilter("UNMATCHED")}
+                    className={`h-7 text-xs px-2.5 rounded-full ${
+                      statusFilter === "UNMATCHED"
+                        ? "bg-amber-600 hover:bg-amber-700 text-white font-bold"
+                        : "border-amber-300 text-amber-800 hover:bg-amber-50"
+                    }`}
+                  >
+                    Pending ({metrics.unmatched})
+                  </Button>
+                  <Button
+                    variant={statusFilter === "MATCHED" ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setStatusFilter("MATCHED")}
+                    className={`h-7 text-xs px-2.5 rounded-full ${
+                      statusFilter === "MATCHED"
+                        ? "bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                        : "border-emerald-300 text-emerald-800 hover:bg-emerald-50"
+                    }`}
+                  >
+                    Matched ({metrics.matched})
+                  </Button>
+                  <Button
+                    variant={statusFilter === "NO_MATCH" ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setStatusFilter("NO_MATCH")}
+                    className={`h-7 text-xs px-2.5 rounded-full ${
+                      statusFilter === "NO_MATCH"
+                        ? "bg-rose-600 hover:bg-rose-700 text-white"
+                        : "border-rose-300 text-rose-800 hover:bg-rose-50"
+                    }`}
+                  >
+                    No Match Found ({metrics.noMatch})
+                  </Button>
+                  <Button
+                    variant={statusFilter === "APPLIED" ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setStatusFilter("APPLIED")}
+                    className={`h-7 text-xs px-2.5 rounded-full ${
+                      statusFilter === "APPLIED"
+                        ? "bg-blue-600 hover:bg-blue-700 text-white"
+                        : "border-blue-300 text-blue-800 hover:bg-blue-50"
+                    }`}
+                  >
+                    Applied ({metrics.applied})
+                  </Button>
+                  <Button
+                    variant={statusFilter === "ALL" ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setStatusFilter("ALL")}
+                    className={`h-7 text-xs px-2.5 rounded-full ${statusFilter === "ALL" ? "bg-slate-900" : ""}`}
+                  >
+                    All ({metrics.total})
+                  </Button>
+                </div>
+
+                <div className="flex items-center gap-2 text-slate-500">
+                  <span>Page size:</span>
+                  <select
+                    value={migrationPageSize}
+                    onChange={(e) => setMigrationPageSize(Number(e.target.value))}
+                    className="h-7 text-xs rounded border border-slate-200 bg-white px-2"
+                  >
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                    <option value={500}>500</option>
+                  </select>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Migration Items Table */}
+          <Card>
+            <CardHeader className="py-3 px-4 border-b bg-slate-50/70">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-700">
+                  Showing {paginatedMigrationItems.length > 0 ? (migrationPage - 1) * migrationPageSize + 1 : 0} to{" "}
+                  {Math.min(migrationPage * migrationPageSize, filteredMigrationItems.length)} of{" "}
+                  {filteredMigrationItems.length} items
+                </span>
+                <span className="text-slate-500">
+                  Price effective date for migration: <strong>{effectiveDateInput}</strong>
+                </span>
+              </div>
+            </CardHeader>
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-slate-100/70 text-xs">
+                    <TableHead className="w-14">S.No</TableHead>
+                    <TableHead className="w-40">Category & Supplier</TableHead>
+                    <TableHead className="min-w-[220px]">01 Nov Sheet Item Name</TableHead>
+                    <TableHead className="w-28 text-right">01 Nov Rate</TableHead>
+                    <TableHead className="min-w-[280px]">Matched Master & System Supplier</TableHead>
+                    <TableHead className="w-32 text-center">Status</TableHead>
+                    <TableHead className="w-48 text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {paginatedMigrationItems.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={7} className="text-center py-10 text-slate-500">
+                        <AlertCircle className="h-6 w-6 mx-auto mb-2 text-slate-400" />
+                        {statusFilter === "UNMATCHED"
+                          ? "Great job! There are no pending items left in this filter."
+                          : "No sheet items match your current filter criteria."}
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    paginatedMigrationItems.map((item) => {
+                      const mapping = mappings[item.id]
+                      const isApplied = mapping?.applied || false
+                      const hasMaster = !!mapping?.masterId
+                      const status = mapping?.status || (hasMaster ? "MATCHED" : "UNMATCHED")
+                      const masterIng = mapping?.masterId
+                        ? ingredients.find((i) => i.id === mapping.masterId)
+                        : null
+
+                      return (
+                        <TableRow key={item.id} className="hover:bg-slate-50/70 text-xs">
+                          {/* S.No */}
+                          <TableCell className="font-mono text-slate-500 font-semibold">
+                            {item.sNo || "—"}
+                          </TableCell>
+
+                          {/* Category & Sheet Supplier */}
+                          <TableCell>
+                            <div>
+                              <Badge variant="outline" className="text-[10px] px-1.5 py-0 bg-slate-50 font-medium">
+                                {item.category || "General"}
+                              </Badge>
+                              <div className="flex items-center gap-1 text-[11px] text-slate-600 mt-1" title={`Sheet Supplier: ${item.supplier}`}>
+                                <Building2 className="h-3 w-3 text-emerald-600 shrink-0" />
+                                <span className="font-semibold truncate">{item.supplier || "—"}</span>
+                              </div>
+                            </div>
+                          </TableCell>
+
+                          {/* Sheet Item Name & Unit */}
+                          <TableCell>
+                            <div className="font-semibold text-slate-900 leading-tight">
+                              {item.itemName}
+                            </div>
+                            <span className="text-[10px] text-slate-400 font-mono">
+                              Unit: {item.unit || "—"}
+                            </span>
+                          </TableCell>
+
+                          {/* 01 Nov Rate */}
+                          <TableCell className="text-right">
+                            <span className="text-sm font-black text-emerald-700">
+                              ₹{Number(item.rate).toFixed(2)}
+                            </span>
+                            <span className="text-[10px] text-slate-500 block">
+                              / {item.unit}
+                            </span>
+                          </TableCell>
+
+                          {/* Matched Master Ingredient & System Supplier */}
+                          <TableCell>
+                            {(status === "MATCHED" || hasMaster) && masterIng ? (
+                              <div className="space-y-1">
+                                <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                                  <span>{masterIng.name}</span>
+                                  {mapping?.matchedBy === "auto" ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[9px] px-1 py-0 bg-blue-50 text-blue-700 border-blue-200"
+                                      title="Auto-matched via name normalization"
+                                    >
+                                      Auto
+                                    </Badge>
+                                  ) : (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[9px] px-1 py-0 bg-purple-50 text-purple-700 border-purple-200"
+                                      title="Manually mapped by admin"
+                                    >
+                                      Manual
+                                    </Badge>
+                                  )}
+                                </div>
+
+                                {/* System Supplier Pill Display */}
+                                {(() => {
+                                  const sysSupp = getMasterSupplierName(masterIng)
+                                  const sheetSupp = (item.supplier || "").toLowerCase().trim()
+                                  const isSupplierMatch =
+                                    sheetSupp &&
+                                    sysSupp !== "No Supplier" &&
+                                    sysSupp !== "—" &&
+                                    (sysSupp.toLowerCase().includes(sheetSupp) ||
+                                      sheetSupp.includes(sysSupp.toLowerCase()))
+
+                                  return (
+                                    <div className="flex items-center gap-1.5 text-[11px] flex-wrap">
+                                      <span className="text-slate-500 font-medium flex items-center gap-1">
+                                        <Building2 className="h-3 w-3 text-slate-400" />
+                                        System Supplier:
+                                      </span>
+                                      <span
+                                        className={`font-semibold px-1.5 py-0.5 rounded text-[10px] ${
+                                          isSupplierMatch
+                                            ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                                            : sysSupp !== "No Supplier" && sysSupp !== "—"
+                                            ? "bg-slate-100 text-slate-800 border border-slate-200"
+                                            : "text-slate-400 italic"
+                                        }`}
+                                      >
+                                        {sysSupp}
+                                        {isSupplierMatch && (
+                                          <span className="ml-1 text-[9px] text-emerald-700 font-bold">✓ (Sheet Match)</span>
+                                        )}
+                                      </span>
+                                    </div>
+                                  )
+                                })()}
+
+                                {/* Rates & Delta */}
+                                <div className="flex items-center gap-2 text-[11px] text-slate-500 flex-wrap">
+                                  {(() => {
+                                    const eff = getEffectiveIngredientPrice(masterIng)
+                                    const diff = Number(item.rate) - eff.price
+                                    return (
+                                      <>
+                                        <span>Current: ₹{eff.price.toFixed(2)}/{eff.unit}</span>
+                                        <ArrowRight className="h-2.5 w-2.5 text-slate-400" />
+                                        <span className="font-bold text-emerald-700">
+                                          1 Nov: ₹{Number(item.rate).toFixed(2)}/{item.unit}
+                                        </span>
+                                        {diff !== 0 && (
+                                          <span
+                                            className={`font-semibold ${
+                                              diff > 0 ? "text-amber-600" : "text-emerald-600"
+                                            }`}
+                                          >
+                                            ({diff > 0 ? `+₹${diff.toFixed(2)}` : `-₹${Math.abs(diff).toFixed(2)}`})
+                                          </span>
+                                        )}
+                                      </>
+                                    )
+                                  })()}
+                                </div>
+                              </div>
+                            ) : status === "NO_MATCH" ? (
+                              <div className="flex items-center gap-1.5 text-rose-600 font-medium">
+                                <XCircle className="h-4 w-4 shrink-0" />
+                                <span>No match in master database (New item)</span>
+                              </div>
+                            ) : (
+                              <div className="text-amber-700 flex items-center gap-1.5 font-medium">
+                                <HelpCircle className="h-4 w-4 text-amber-500 shrink-0" />
+                                <span>Pending match review</span>
+                              </div>
+                            )}
+                          </TableCell>
+
+                          {/* Status Badge */}
+                          <TableCell className="text-center">
+                            {isApplied ? (
+                              <Badge className="bg-blue-600 text-white font-bold text-[10px] gap-1 px-2 py-0.5">
+                                <Check className="h-3 w-3" />
+                                Applied (1 Nov)
+                              </Badge>
+                            ) : (status === "MATCHED" || hasMaster) ? (
+                              <Badge className="bg-emerald-600 text-white font-bold text-[10px] gap-1 px-2 py-0.5">
+                                <Check className="h-3 w-3" />
+                                Matched
+                              </Badge>
+                            ) : status === "NO_MATCH" ? (
+                              <Badge variant="outline" className="bg-rose-50 text-rose-700 border-rose-300 text-[10px] px-2 py-0.5">
+                                No Match Found
+                              </Badge>
+                            ) : (
+                              <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300 text-[10px] px-2 py-0.5">
+                                Pending
+                              </Badge>
+                            )}
+                          </TableCell>
+
+                          {/* Actions */}
+                          <TableCell className="text-right">
+                            <div className="flex items-center justify-end gap-1.5">
+                              {/* 1. Map / Change Master */}
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => openManualMappingModal(item)}
+                                className="h-7 text-xs px-2 border-slate-300 hover:bg-slate-100"
+                                title="Map or change linked master ingredient"
+                              >
+                                <Edit className="h-3 w-3 mr-1 text-slate-600" />
+                                {(status === "MATCHED" || hasMaster) ? "Change" : "Match"}
+                              </Button>
+
+                              {/* 2. Toggle No Match Found */}
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => handleToggleNoMatch(item)}
+                                className={`h-7 text-xs px-2 ${
+                                  status === "NO_MATCH"
+                                    ? "text-slate-600 hover:bg-slate-100"
+                                    : "text-rose-600 hover:bg-rose-50"
+                                }`}
+                                title={
+                                  status === "NO_MATCH"
+                                    ? "Reset status back to Pending"
+                                    : "Flag that this item does not exist in master ingredients"
+                                }
+                              >
+                                {status === "NO_MATCH" ? "Unmark" : "No Match"}
+                              </Button>
+
+                              {/* 3. Apply Rate to DB (if matched) */}
+                              {(status === "MATCHED" || hasMaster) && (
+                                <Button
+                                  size="sm"
+                                  onClick={() => handleApplyRateForItem(item)}
+                                  className="h-7 text-xs px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-2xs"
+                                  title="Apply this rate for 1 Nov in Firestore without changing master name"
+                                >
+                                  <Save className="h-3 w-3 mr-1" />
+                                  Apply
+                                </Button>
+                              )}
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+
+            {/* Pagination Footer */}
+            {migrationTotalPages > 1 && (
+              <div className="p-3 border-t flex items-center justify-between text-xs bg-slate-50/50">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setMigrationPage((p) => Math.max(1, p - 1))}
+                  disabled={migrationPage === 1}
+                  className="h-8 text-xs"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5 mr-1" />
+                  Previous
+                </Button>
+
+                <div className="flex items-center gap-1 font-medium text-slate-700">
+                  <span>Page</span>
+                  <strong className="font-bold text-slate-900">{migrationPage}</strong>
+                  <span>of</span>
+                  <strong className="font-bold text-slate-900">{migrationTotalPages}</strong>
+                </div>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setMigrationPage((p) => Math.min(migrationTotalPages, p + 1))}
+                  disabled={migrationPage === migrationTotalPages}
+                  className="h-8 text-xs"
+                >
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5 ml-1" />
+                </Button>
+              </div>
+            )}
+          </Card>
+        </TabsContent>
+      </Tabs>
+
+      {/* ─── Modal: Manual Master Ingredient Search & Match ──────────────────── */}
+      <Dialog
+        open={!!mappingModalItem}
+        onOpenChange={(open) => {
+          if (!open) {
+            setMappingModalItem(null)
+            setSelectedMasterForModal(null)
+          }
+        }}
+      >
+        <DialogContent className="w-[94vw] sm:max-w-[700px] max-h-[90vh] flex flex-col p-6 overflow-hidden">
+          <DialogHeader className="border-b pb-3 shrink-0">
+            <DialogTitle className="text-lg font-bold flex items-center gap-2 text-slate-900">
+              <Sparkles className="h-5 w-5 text-emerald-600" />
+              Match Sheet Item to Master Ingredient
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Select the master ingredient to link. Its official name will <strong>never</strong> be modified; clicking <strong>Apply Final</strong> records the 1 Nov rate and immediately moves it out of Pending into Matched.
+            </DialogDescription>
+
+            {/* Target Sheet Item Summary Box with Supplier */}
+            {mappingModalItem && (
+              <div className="mt-3 bg-emerald-50/70 border border-emerald-200 rounded-lg p-3 text-xs">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-emerald-800 tracking-wider">
+                      Sheet Item #{mappingModalItem.sNo}
+                    </span>
+                    <div className="text-sm font-bold text-slate-900 mt-0.5">
+                      {mappingModalItem.itemName}
+                    </div>
+                    <div className="flex items-center gap-2 text-slate-600 mt-1 flex-wrap">
+                      <Badge variant="outline" className="text-[10px] bg-white font-medium">
+                        Category: {mappingModalItem.category}
+                      </Badge>
+                      <span className="inline-flex items-center gap-1 font-semibold text-emerald-950 bg-emerald-100/90 px-2 py-0.5 rounded text-[11px] border border-emerald-300">
+                        <Building2 className="h-3 w-3 text-emerald-700" />
+                        Sheet Vendor: <strong>{mappingModalItem.supplier}</strong>
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] uppercase font-bold text-emerald-800 tracking-wider block">
+                      01 Nov Rate
+                    </span>
+                    <strong className="text-base font-black text-emerald-700">
+                      ₹{Number(mappingModalItem.rate).toFixed(2)}
+                    </strong>
+                    <span className="text-slate-500 ml-1">/ {mappingModalItem.unit}</span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </DialogHeader>
+
+          {/* Search Bar for Master Ingredients & Quick Supplier Filter */}
+          <div className="pt-3 pb-2 shrink-0 space-y-2">
+            <div className="flex items-center justify-between flex-wrap gap-1">
+              <Label className="text-xs font-semibold text-slate-700">
+                Search Master Ingredients:
+              </Label>
+              {mappingModalItem?.supplier && (
+                <button
+                  type="button"
+                  onClick={() => setModalCatalogSearch(mappingModalItem.supplier)}
+                  className="text-[11px] text-emerald-700 hover:text-emerald-900 hover:underline flex items-center gap-1 font-semibold cursor-pointer"
+                  title="Filter master list by sheet vendor"
+                >
+                  <Building2 className="h-3 w-3 text-emerald-600" />
+                  Filter by Sheet Supplier: <u>"{mappingModalItem.supplier}"</u>
+                </button>
+              )}
+            </div>
+            <div className="relative">
+              <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+              <Input
+                placeholder="Search by ingredient name, system supplier, brand, or HSN code..."
+                value={modalCatalogSearch}
+                onChange={(e) => setModalCatalogSearch(e.target.value)}
+                className="pl-9 pr-8 h-9 text-xs"
+                autoFocus
+              />
+              {modalCatalogSearch && (
+                <button
+                  type="button"
+                  onClick={() => setModalCatalogSearch("")}
+                  className="absolute right-2.5 top-2.5 text-xs text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  &times;
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Master Ingredients Selection List */}
+          <div className="flex-1 overflow-y-auto border rounded-lg divide-y pr-1">
+            {modalFilteredMasterIngredients.length === 0 ? (
+              <div className="text-center py-8 text-xs text-slate-500">
+                No matching master ingredients found.
+              </div>
+            ) : (
+              modalFilteredMasterIngredients.map((master) => {
+                const isSelected = selectedMasterForModal?.id === master.id
+                const eff = getEffectiveIngredientPrice(master)
+
+                return (
+                  <div
+                    key={master.id}
+                    onClick={() => setSelectedMasterForModal(master)}
+                    className={`p-2.5 text-xs flex items-center justify-between cursor-pointer transition-colors ${
+                      isSelected
+                        ? "bg-emerald-50 border-l-4 border-l-emerald-600"
+                        : "hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                        <span>{master.name}</span>
+                        {master.packing && (
+                          <Badge variant="outline" className="text-[9px] px-1 py-0">
+                            {master.packing}
+                          </Badge>
+                        )}
+                      </div>
+
+                      {/* System Supplier & Template Details */}
+                      <div className="text-[11px] flex items-center gap-2 flex-wrap">
+                        {(() => {
+                          const sysSupplier = getMasterSupplierName(master)
+                          const sheetSupp = (mappingModalItem?.supplier || "").toLowerCase().trim()
+                          const isSupplierMatch =
+                            sheetSupp &&
+                            sysSupplier !== "No Supplier" &&
+                            sysSupplier !== "—" &&
+                            (sysSupplier.toLowerCase().includes(sheetSupp) ||
+                              sheetSupp.includes(sysSupplier.toLowerCase()))
+
+                          return (
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                isSupplierMatch
+                                  ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                                  : sysSupplier !== "No Supplier" && sysSupplier !== "—"
+                                  ? "bg-slate-100 text-slate-800 border border-slate-200"
+                                  : "bg-slate-50 text-slate-400 italic"
+                              }`}
+                            >
+                              <Building2 className="h-3 w-3" />
+                              <span>System Supplier: {sysSupplier}</span>
+                              {isSupplierMatch && (
+                                <Badge className="bg-emerald-600 text-white text-[9px] px-1 py-0 ml-0.5 font-bold">
+                                  Supplier Match
+                                </Badge>
+                              )}
+                            </span>
+                          )
+                        })()}
+                        <span className="text-slate-300">&bull;</span>
+                        <span className="text-slate-500">Template: {getNameById(master.templateId, templates)}</span>
+                        <span className="text-slate-300">&bull;</span>
+                        <span className="text-slate-500">Unit: {master.u1 || "Kg"}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0 ml-2">
+                      <div className="text-right">
+                        <span className="text-[10px] text-slate-400 block">Current Rate</span>
+                        <strong className="text-slate-700 font-bold">
+                          ₹{eff.price.toFixed(2)}
+                        </strong>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant={isSelected ? "default" : "outline"}
+                        className={`h-7 text-xs px-2.5 ${
+                          isSelected ? "bg-emerald-600 hover:bg-emerald-700 text-white font-bold" : ""
+                        }`}
+                      >
+                        {isSelected ? <Check className="h-3.5 w-3.5 mr-1" /> : null}
+                        {isSelected ? "Selected" : "Select"}
+                      </Button>
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          {/* Selected Confirmation Preview Box */}
+          {selectedMasterForModal && mappingModalItem && (
+            <div className="mt-3 p-3 rounded-lg border border-emerald-300 bg-emerald-50/70 text-xs shrink-0 flex items-center justify-between">
+              <div className="space-y-1">
+                <span className="text-[10px] uppercase font-bold text-emerald-800 tracking-wider block">
+                  Target Master Ingredient Selected
+                </span>
+                <span className="font-bold text-slate-900 text-sm">
+                  {selectedMasterForModal.name}
+                </span>
+                <div className="flex items-center gap-2 text-[11px] text-slate-700 flex-wrap">
+                  <span className="font-semibold text-emerald-950 inline-flex items-center gap-1">
+                    <Building2 className="h-3 w-3 text-emerald-700" />
+                    System Supplier: <strong>{getMasterSupplierName(selectedMasterForModal)}</strong>
+                  </span>
+                  <span className="text-slate-300">&bull;</span>
+                  <span className="text-slate-600">
+                    Sheet Vendor: <strong>{mappingModalItem.supplier}</strong>
+                  </span>
+                </div>
+                <span className="text-[10px] text-emerald-700 block">
+                  🔒 Official name will remain protected &bull; November rate will be recorded as ₹{Number(mappingModalItem.rate).toFixed(2)}/{mappingModalItem.unit}
+                </span>
+              </div>
+              <Badge className="bg-emerald-600 text-white text-[10px] px-2 py-0.5">Ready to Link</Badge>
+            </div>
+          )}
+
+          <DialogFooter className="border-t pt-3 shrink-0 flex items-center justify-between sm:justify-between">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                if (mappingModalItem) {
+                  handleToggleNoMatch(mappingModalItem)
+                  setMappingModalItem(null)
+                  setSelectedMasterForModal(null)
+                }
+              }}
+              className="text-xs text-rose-600 hover:bg-rose-50"
+            >
+              Mark as "No Match Found"
+            </Button>
+
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setMappingModalItem(null)
+                  setSelectedMasterForModal(null)
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!selectedMasterForModal || isModalApplying}
+                onClick={handleConfirmManualMatch}
+                className="text-xs font-semibold border-slate-300 hover:bg-slate-100"
+                title="Match item without immediately writing rate"
+              >
+                Match Only
+              </Button>
+              <Button
+                size="sm"
+                disabled={!selectedMasterForModal || isModalApplying}
+                onClick={handleModalApplyFinal}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs gap-1.5 shadow-2xs"
+                title="Apply 1 Nov rate immediately in database and move from Pending to Matched"
+              >
+                {isModalApplying ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCheck className="h-3.5 w-3.5" />
+                )}
+                {isModalApplying ? "Applying Rate..." : "Apply Final & Match"}
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* ─── Modal: Date-Wise Price Master & Session History ───────────────── */}
       <Dialog open={isPriceModalOpen} onOpenChange={setIsPriceModalOpen}>
@@ -632,7 +2451,7 @@ export default function IngredientsPage() {
                   Date-Wise Price Master: {selectedIngredientForPrice?.name}
                 </DialogTitle>
                 <DialogDescription className="text-xs text-muted-foreground mt-1">
-                  Record day-wise and seasonal pricing fluctuations (e.g. ₹20 in April vs ₹40 in November). The dispatch cost engine automatically applies the rate active on each specific date.
+                  Record day-wise and seasonal pricing fluctuations. The dispatch cost engine automatically applies the rate active on each specific date.
                 </DialogDescription>
               </div>
             </div>
@@ -647,7 +2466,9 @@ export default function IngredientsPage() {
                 <div className="grid grid-cols-3 gap-3 pt-3">
                   <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-[10px] uppercase font-bold text-slate-700 tracking-wider block">Default Static Rate</span>
+                      <span className="text-[10px] uppercase font-bold text-slate-700 tracking-wider block">
+                        Default Static Rate
+                      </span>
                       <button
                         type="button"
                         onClick={() => openDefaultRateEdit(selectedIngredientForPrice)}
@@ -664,18 +2485,24 @@ export default function IngredientsPage() {
                   </div>
 
                   <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
-                    <span className="text-[10px] uppercase font-bold text-emerald-800 tracking-wider block">Active Rate Today</span>
+                    <span className="text-[10px] uppercase font-bold text-emerald-800 tracking-wider block">
+                      Active Rate Today
+                    </span>
                     <div className="text-lg font-bold text-emerald-700 mt-0.5">
                       ₹{effToday.price.toFixed(2)}
                       <span className="text-xs font-normal text-emerald-900 ml-1">/ {effToday.unit}</span>
                     </div>
                     <span className="text-[10px] font-medium text-emerald-700">
-                      {effToday.rateType === "dynamic" ? `Dynamic (${effToday.effectiveDate})` : "Default rate active"}
+                      {effToday.rateType === "dynamic"
+                        ? `Dynamic (${effToday.effectiveDate})`
+                        : "Default rate active"}
                     </span>
                   </div>
 
                   <div className="bg-purple-50 border border-purple-200 rounded-lg p-2.5">
-                    <span className="text-[10px] uppercase font-bold text-purple-800 tracking-wider block">Date Revisions</span>
+                    <span className="text-[10px] uppercase font-bold text-purple-800 tracking-wider block">
+                      Date Revisions
+                    </span>
                     <div className="text-lg font-bold text-purple-900 mt-0.5">
                       {selectedIngredientForPrice.priceHistory?.length || 0} records
                     </div>
@@ -695,7 +2522,6 @@ export default function IngredientsPage() {
               </h4>
 
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                {/* Effective Date */}
                 <div className="space-y-1">
                   <Label htmlFor="effectiveDate" className="text-xs font-medium">
                     Effective Date *
@@ -709,7 +2535,6 @@ export default function IngredientsPage() {
                   />
                 </div>
 
-                {/* Price / Rate */}
                 <div className="space-y-1">
                   <Label htmlFor="priceVal" className="text-xs font-medium">
                     Rate (₹) *
@@ -728,7 +2553,6 @@ export default function IngredientsPage() {
                   </div>
                 </div>
 
-                {/* Unit */}
                 <div className="space-y-1">
                   <Label htmlFor="priceUnit" className="text-xs font-medium">
                     Unit
@@ -737,7 +2561,7 @@ export default function IngredientsPage() {
                     id="priceUnit"
                     value={priceFormData.unit}
                     onChange={(e) => setPriceFormData({ ...priceFormData, unit: e.target.value })}
-                    className="w-full h-9 rounded-md border border-input bg-white px-3 py-1 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="w-full h-9 rounded-md border border-input bg-white px-3 py-1 text-xs shadow-2xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <option value="Kg">Kg</option>
                     <option value="Gm">Gm</option>
@@ -749,14 +2573,13 @@ export default function IngredientsPage() {
                   </select>
                 </div>
 
-                {/* Session / Season Name */}
                 <div className="space-y-1">
                   <Label htmlFor="sessionName" className="text-xs font-medium">
                     Session / Period
                   </Label>
                   <Input
                     id="sessionName"
-                    placeholder="e.g. April Mandi, Summer, Winter"
+                    placeholder="e.g. 01 Nov 2026 Revision, Summer"
                     value={priceFormData.session}
                     onChange={(e) => setPriceFormData({ ...priceFormData, session: e.target.value })}
                     className="h-9 text-xs bg-white"
@@ -764,10 +2587,9 @@ export default function IngredientsPage() {
                 </div>
               </div>
 
-              {/* Notes & Submit Row */}
               <div className="flex flex-col sm:flex-row items-center gap-3 pt-1">
                 <Input
-                  placeholder="Optional remarks (e.g. Mandi rate increase, Vendor contract update)..."
+                  placeholder="Optional remarks (e.g. Mandi rate revision, vendor contract)..."
                   value={priceFormData.notes}
                   onChange={(e) => setPriceFormData({ ...priceFormData, notes: e.target.value })}
                   className="h-9 text-xs bg-white flex-1"
@@ -776,7 +2598,7 @@ export default function IngredientsPage() {
                   size="sm"
                   onClick={handleSavePriceRevision}
                   disabled={isSavingPrice}
-                  className="h-9 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold gap-1.5 px-4 shrink-0 shadow-xs"
+                  className="h-9 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold gap-1.5 px-4 shrink-0 shadow-2xs"
                 >
                   {isSavingPrice ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -800,10 +2622,11 @@ export default function IngredientsPage() {
                 </span>
               </div>
 
-              {(!selectedIngredientForPrice?.priceHistory || selectedIngredientForPrice.priceHistory.length === 0) ? (
+              {!selectedIngredientForPrice?.priceHistory ||
+              selectedIngredientForPrice.priceHistory.length === 0 ? (
                 <div className="text-center py-6 border border-dashed rounded-lg bg-slate-50/50 text-xs text-muted-foreground">
                   <Clock className="h-6 w-6 mx-auto mb-1 text-slate-400 opacity-60" />
-                  No date-wise history recorded yet. Enter a rate above to begin tracking day-wise pricing.
+                  No date-wise history recorded yet. Enter a rate above or run the 1 Nov Migration to populate.
                 </div>
               ) : (
                 <div className="rounded-lg border overflow-hidden">
@@ -826,12 +2649,18 @@ export default function IngredientsPage() {
                             selectedIngredientForPrice.price === rec.price
 
                           return (
-                            <TableRow key={rec.id || `rec_${rIdx}`} className={isTodayActive ? "bg-emerald-50/40" : ""}>
+                            <TableRow
+                              key={rec.id || `rec_${rIdx}`}
+                              className={isTodayActive ? "bg-emerald-50/40" : ""}
+                            >
                               <TableCell className="font-mono text-xs font-medium py-2.5">
                                 <div className="flex items-center gap-1.5">
                                   <span>{rec.effectiveDate}</span>
                                   {isTodayActive && (
-                                    <Badge variant="outline" className="text-[9px] px-1 py-0 bg-emerald-100 text-emerald-800 border-emerald-300">
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[9px] px-1 py-0 bg-emerald-100 text-emerald-800 border-emerald-300"
+                                    >
                                       Active Today
                                     </Badge>
                                   )}
@@ -841,7 +2670,9 @@ export default function IngredientsPage() {
                                 <strong className="text-emerald-700 font-bold text-xs">
                                   ₹{Number(rec.price).toFixed(2)}
                                 </strong>
-                                <span className="text-[11px] text-muted-foreground ml-1">/ {rec.unit}</span>
+                                <span className="text-[11px] text-muted-foreground ml-1">
+                                  / {rec.unit}
+                                </span>
                               </TableCell>
                               <TableCell className="py-2.5 text-xs text-slate-700">
                                 <span className="font-medium bg-slate-100 px-2 py-0.5 rounded text-[11px]">
@@ -906,12 +2737,22 @@ export default function IngredientsPage() {
                     <strong className="text-sm font-bold text-emerald-700">
                       ₹{simulatedPriceResult.price.toFixed(2)} / {simulatedPriceResult.unit}
                     </strong>
-                    <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${simulatedPriceResult.rateType === "dynamic" ? "bg-emerald-100 text-emerald-800 border-emerald-300 font-semibold" : "bg-slate-100 text-slate-700 border-slate-300 font-normal"}`}>
-                      {simulatedPriceResult.rateType === "dynamic" ? "Dynamic Date Rate Active" : "Default Rate Considered"}
+                    <Badge
+                      variant="outline"
+                      className={`text-[10px] px-1.5 py-0 ${
+                        simulatedPriceResult.rateType === "dynamic"
+                          ? "bg-emerald-100 text-emerald-800 border-emerald-300 font-semibold"
+                          : "bg-slate-100 text-slate-700 border-slate-300 font-normal"
+                      }`}
+                    >
+                      {simulatedPriceResult.rateType === "dynamic"
+                        ? "Dynamic Date Rate Active"
+                        : "Default Rate Considered"}
                     </Badge>
                     {simulatedPriceResult.effectiveDate && (
                       <span className="text-[11px] text-muted-foreground ml-auto">
-                        (Effective since: {simulatedPriceResult.effectiveDate} &bull; {simulatedPriceResult.session || "Regular"})
+                        (Effective since: {simulatedPriceResult.effectiveDate} &bull;{" "}
+                        {simulatedPriceResult.session || "Regular"})
                       </span>
                     )}
                   </div>
@@ -937,7 +2778,7 @@ export default function IngredientsPage() {
               Edit Default Rate: {selectedIngredientForDefaultRate?.name}
             </DialogTitle>
             <DialogDescription className="text-xs text-muted-foreground">
-              This is the static baseline rate. If no dynamic date-wise revision exists for a day, dispatch calculations automatically consider this default rate.
+              This is the static baseline rate. If no dynamic date revision exists for a day, dispatch calculations consider this default rate.
             </DialogDescription>
           </DialogHeader>
 
@@ -968,7 +2809,7 @@ export default function IngredientsPage() {
                 id="defaultUnitInputVal"
                 value={defaultUnitInput}
                 onChange={(e) => setDefaultUnitInput(e.target.value)}
-                className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-2xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <option value="Kg">Kg</option>
                 <option value="Gm">Gm</option>
@@ -1006,7 +2847,11 @@ export default function IngredientsPage() {
                 disabled={isSavingDefaultRate}
                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold gap-1 text-xs"
               >
-                {isSavingDefaultRate ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                {isSavingDefaultRate ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
                 {isSavingDefaultRate ? "Saving..." : "Save Default Rate"}
               </Button>
             </div>

@@ -31,6 +31,9 @@ interface StructureAssignment {
 }
 
 export interface MealPlanStructureAssignment {
+  companyName?: string
+  buildingName?: string
+  dailyMG?: { [day: string]: number }
   id: string
   companyId: string
   buildingId: string
@@ -40,7 +43,7 @@ export interface MealPlanStructureAssignment {
       subServices: Array<{
         mealPlans: Array<{
           mealPlanId: string
-          subMealPlans: Array<{ subMealPlanId: string }>
+          subMealPlans: Array<{ subMealPlanId: string; subMealPlanName?: string; maxFrequency?: number; preQtyPiece?: number; preQtyKg?: number }>
         }>
       }>
     }>

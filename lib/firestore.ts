@@ -416,7 +416,7 @@ export interface MealPlan extends BaseEntity {
   name: string
   description?: string
   status: string
-  vendorId?: string
+  vendorId?: string; isRepeatPlan?: boolean; defaultItemId?: any; defaultPieceQty?: number; defaultKgQty?: number;
 }
 
 export interface SubMealPlan extends BaseEntity {
@@ -425,7 +425,7 @@ export interface SubMealPlan extends BaseEntity {
   mealPlanName?: string
   description?: string
   status: string
-  vendorId?: string
+  vendorId?: string; isRepeatPlan?: boolean; defaultItemId?: any; defaultPieceQty?: number; defaultKgQty?: number;
 }
 
 export const mealPlansService = new FirestoreService<MealPlan>("mealPlans")
@@ -435,7 +435,7 @@ export interface Service extends BaseEntity {
   name: string
   description?: string
   status: string
-  vendorId?: string
+  vendorId?: string; isRepeatPlan?: boolean; defaultItemId?: any; defaultPieceQty?: number; defaultKgQty?: number;
 }
 
 export interface SubService extends BaseEntity {
@@ -445,7 +445,7 @@ export interface SubService extends BaseEntity {
   description?: string
   status: string
   showConfirmation?: boolean
-  vendorId?: string
+  vendorId?: string; isRepeatPlan?: boolean; defaultItemId?: any; defaultPieceQty?: number; defaultKgQty?: number;
 }
 
 export const servicesService = new FirestoreService<Service>("services")
@@ -719,7 +719,7 @@ export interface AttendanceSession extends BaseEntity {
   userId: string
   employeeName: string
   companyId: string
-  vendorId?: string
+  vendorId?: string; isRepeatPlan?: boolean; defaultItemId?: any; defaultPieceQty?: number; defaultKgQty?: number;
   date: string // "YYYY-MM-DD"
   
   shiftStartedAt: Timestamp

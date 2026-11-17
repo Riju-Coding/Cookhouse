@@ -131,6 +131,8 @@ export default function SubMealPlansPage() {
     { key: "name", label: "Name" },
     { key: "mealPlanName", label: "Meal Plan" },
     { key: "description", label: "Description" },
+
+
     { key: "isRepeatPlan", label: "Repeat Plan", render: (value: boolean) => (value ? "Yes" : "No") },
     { key: "defaultItemName", label: "Default Item(s)" },
     { key: "status", label: "Status" },
@@ -145,9 +147,21 @@ export default function SubMealPlansPage() {
       required: true,
       options: mealPlans.map((mp) => ({ value: mp.id, label: mp.name })),
     },
-    { name: "description", label: "Description", type: "text" as const },
+    { name: "description", label: "Description", type: "text" as const }, /*
     {
-      name: "status",
+      name: "defaultPieceQty",
+      label: "Default Piece Quantity (Pcs/Pax if piece item, e.g. 2)",
+      type: "text" as const,
+      required: false,
+    },
+    {
+      name: "defaultKgQty",
+      label: "Default Weight Quantity (Kg/Pax if weight item, e.g. 0.15)",
+      type: "text" as const,
+      required: false,
+    },
+    {
+*/ { name: "status",
       label: "Status",
       type: "select" as const,
       required: true,

@@ -64,8 +64,8 @@ import {
 import { collection, getDocs, doc, getDoc, setDoc, serverTimestamp, query, where } from "firebase/firestore"
 import { db } from "@/lib/firebase"
 import { toast } from "@/hooks/use-toast"
-import { servicesService, subServicesService, menuItemsService } from "@/lib/services"
-import type { Service, SubService, MenuItem } from "@/lib/types"
+import { servicesService, subServicesService, menuItemsService, subMealPlansService, mealPlanStructureAssignmentsService } from "@/lib/services"
+import type { Service, SubService, MenuItem, SubMealPlan } from "@/lib/types"
 import {
   ingredientsService,
   getEffectiveIngredientPrice,
@@ -82,7 +82,7 @@ export interface DispatchMenuItem {
   serviceId?: string
   serviceName?: string
   subServiceId?: string
-  subServiceName?: string
+  subServiceName?: string; subMealPlanId?: string
   quantity: number
   unit: string
   portionPerPax: number // in Kg (e.g. 0.15 Kg)
@@ -136,8 +136,8 @@ const FastQuantityInput = React.memo(({
   const [localVal, setLocalVal] = useState<string>(value === 0 ? "" : String(value))
   const [isSaving, setIsSaving] = useState(false)
   const [showSavedCheck, setShowSavedCheck] = useState(false)
-  const debounceTimer = useRef<NodeJS.Timeout | null>(null)
-  const savedTimer = useRef<NodeJS.Timeout | null>(null)
+  const debounceTimer = useRef<any>(null)
+  const savedTimer = useRef<any>(null)
 
   useEffect(() => {
     setLocalVal(value === 0 ? "" : String(value))
@@ -224,8 +224,8 @@ const FastMGInput = React.memo(({
   const [localVal, setLocalVal] = useState<string>(value === 0 ? "" : String(value))
   const [isSaving, setIsSaving] = useState(false)
   const [showSavedCheck, setShowSavedCheck] = useState(false)
-  const debounceTimer = useRef<NodeJS.Timeout | null>(null)
-  const savedTimer = useRef<NodeJS.Timeout | null>(null)
+  const debounceTimer = useRef<any>(null)
+  const savedTimer = useRef<any>(null)
 
   useEffect(() => {
     setLocalVal(value === 0 ? "" : String(value))
@@ -335,7 +335,7 @@ const ModalCompanyCard = React.memo(({
   onOpenAddItem,
 }: ModalCompanyCardProps) => {
   // Group this company's items by Service & Sub-Service
-  const { groups, compTotalKg } = useMemo(() => {
+  const { groups, compTotalKg, compTotalCost } = useMemo(() => {
     const groupedMap: { [key: string]: { serviceName: string; subServiceName: string; items: { it: DispatchMenuItem; originalIndex: number }[] } } = {}
 
     company.items.forEach((it, originalIdx) => {
@@ -512,7 +512,7 @@ const ModalCompanyCard = React.memo(({
               {/* Dishes in this Service & Sub-Service */}
               <div className="space-y-2">
                 {grp.items.map(({ it, originalIndex }) => {
-                  const suggestedQty = parseFloat(((company.mg || 0) * (it.portionPerPax || 0.15)).toFixed(1))
+                  const suggestedQty = (it.unit === "Pcs" ? Math.round((company.mg || 0) * (it.portionPerPax || 1)) : parseFloat(((company.mg || 0) * (it.portionPerPax || 0.15)).toFixed(1)))
                   const linkedRecipe = (it.recipeId ? recipeMap.get(it.recipeId) : null) || 
                     recipeMap.get(it.menuItemId) || 
                     recipeMap.get(it.name.trim().toUpperCase())
@@ -534,7 +534,7 @@ const ModalCompanyCard = React.memo(({
                           <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mt-0.5 flex-wrap">
                             <span className="text-slate-500">{it.category || "Dish"}</span>
                             <span>&bull;</span>
-                            <span>Portion: {(it.portionPerPax * 1000).toFixed(0)}g</span>
+                            <span>Portion: {it.unit === "Pcs" ? `${it.portionPerPax} Pcs/pax` : `${(it.portionPerPax * 1000).toFixed(0)}g`}</span>
                             {costInfo.unitCost > 0 && (
                               <>
                                 <span>&bull;</span>
@@ -578,7 +578,7 @@ const ModalCompanyCard = React.memo(({
                                         </Badge>
                                       )}
                                     </div>
-                                    <span className="text-slate-400 font-mono">Portion: {(it.portionPerPax * 1000).toFixed(0)}g</span>
+                                    <span className="text-slate-400 font-mono">Portion: {it.unit === "Pcs" ? `${it.portionPerPax} Pcs/pax` : `${(it.portionPerPax * 1000).toFixed(0)}g`}</span>
                                   </div>
                                   <div className="space-y-1 pt-0.5">
                                     {costInfo.breakdown && costInfo.breakdown.length > 0 ? (
@@ -707,6 +707,8 @@ export default function DispatchManagementPage() {
   const [allIngredients, setAllIngredients] = useState<Ingredient[]>([])
   const [isCostModalOpen, setIsCostModalOpen] = useState(false)
   const [recipeMap, setRecipeMap] = useState<Map<string, any>>(new Map()) // menuItemId -> recipe
+  const [subMealPlansMap, setSubMealPlansMap] = useState<Map<string, SubMealPlan>>(new Map())
+  const [structureAssignments, setStructureAssignments] = useState<any[]>([])
 
   // Active day dispatch state
   const [companiesDispatch, setCompaniesDispatch] = useState<CompanyDispatch[]>([])
@@ -832,7 +834,7 @@ export default function DispatchManagementPage() {
       priceUnit: string
       effectiveDate: string
       session?: string
-      lineCost: number
+      lineCost: number; rateType?: string
     }[] = []
 
     recipe.ingredients.forEach((ing: any) => {
@@ -892,13 +894,13 @@ export default function DispatchManagementPage() {
     try {
       setLoading(true)
       // Load companies, services, subServices, menuItems, recipeMaster in parallel
-      const [compSnap, srvs, subs, items, recipeSnap, ings] = await Promise.all([
+      const [compSnap, srvs, subs, items, recipeSnap, ings, smpList, mpsAssignments] = await Promise.all([
         getDocs(collection(db, "companies")),
         servicesService.getAll().catch(() => []),
         subServicesService.getAll().catch(() => []),
         menuItemsService.getAll().catch(() => []),
         getDocs(collection(db, "recipeMaster")).catch(() => ({ docs: [] } as any)),
-        ingredientsService.getAll().catch(() => [])
+        ingredientsService.getAll().catch(() => []), subMealPlansService.getAll().catch(() => []), mealPlanStructureAssignmentsService.getAll().catch(() => [])
       ])
 
       const comps = compSnap.docs.map(d => ({ id: d.id, name: (d.data().name || "Unnamed") as string }))
@@ -907,6 +909,7 @@ export default function DispatchManagementPage() {
       setAllSubServices(subs || [])
       setAllMenuItems(items || [])
       setAllIngredients(ings || [])
+      const smpMap = new Map<string, SubMealPlan>(); (smpList || []).forEach((s: any) => smpMap.set(s.id, s)); setSubMealPlansMap(smpMap); setStructureAssignments(mpsAssignments || []);
 
       const rMap = new Map<string, any>()
       recipeSnap.docs.forEach((d: any) => {
@@ -925,7 +928,7 @@ export default function DispatchManagementPage() {
       subs.forEach(ss => ssMap.set(ss.id, ss))
 
       // Load today's dispatch with all master data ready
-      await loadDispatchForDate(todayStr, itemMap, sMap, ssMap, rMap, comps)
+      await loadDispatchForDate(todayStr, itemMap, sMap, ssMap, rMap, comps, smpMap, mpsAssignments || [])
     } catch (err) {
       console.error("Error loading master data:", err)
       toast({ title: "Error", description: "Failed to load master data", variant: "destructive" })
@@ -938,11 +941,11 @@ export default function DispatchManagementPage() {
   const extractHierarchicalDishes = (
     dayData: any,
     sMap: Map<string, Service>,
-    ssMap: Map<string, SubService>
-  ): Array<{ itemId: string; serviceId?: string; serviceName?: string; subServiceId?: string; subServiceName?: string }> => {
+    ssMap: Map<string, SubService>, smpMap?: Map<string, any>
+  ): Array<{ itemId: string; serviceId?: string; serviceName?: string; subServiceId?: string; subServiceName?: string; subMealPlanId?: string }> => {
     if (!dayData || typeof dayData !== "object") return []
 
-    const results: Array<{ itemId: string; serviceId?: string; serviceName?: string; subServiceId?: string; subServiceName?: string }> = []
+    const results: Array<{ itemId: string; serviceId?: string; serviceName?: string; subServiceId?: string; subServiceName?: string; subMealPlanId?: string }> = []
     const seen = new Set<string>()
 
     const walk = (
@@ -950,7 +953,7 @@ export default function DispatchManagementPage() {
       curSvcId?: string,
       curSvcName?: string,
       curSubId?: string,
-      curSubName?: string
+      curSubName?: string, curSmpId?: string
     ) => {
       if (!curr || typeof curr !== "object") return
 
@@ -958,7 +961,7 @@ export default function DispatchManagementPage() {
       if (Array.isArray(curr.menuItemIds)) {
         curr.menuItemIds.forEach((itemId: string) => {
           if (!itemId) return
-          const dedupeKey = `${itemId}__${curSvcId || ''}__${curSubId || ''}`
+          const dedupeKey = `${itemId}__${curSvcId || ''}__${curSubId || ''}__${curSmpId || ''}`
           if (!seen.has(dedupeKey)) {
             seen.add(dedupeKey)
             results.push({
@@ -966,7 +969,7 @@ export default function DispatchManagementPage() {
               serviceId: curSvcId,
               serviceName: curSvcName || (curSvcId ? sMap.get(curSvcId)?.name : undefined),
               subServiceId: curSubId,
-              subServiceName: curSubName || (curSubId ? ssMap.get(curSubId)?.name : undefined)
+              subServiceName: curSubName || (curSubId ? ssMap.get(curSubId)?.name : undefined), subMealPlanId: curSmpId
             })
           }
         })
@@ -980,7 +983,7 @@ export default function DispatchManagementPage() {
         let nextSvcId = curSvcId
         let nextSvcName = curSvcName
         let nextSubId = curSubId
-        let nextSubName = curSubName
+        let nextSubName = curSubName; let nextSmpId = curSmpId; if (smpMap && smpMap.has(key)) { nextSmpId = key; } else if (val && typeof val === "object" && Array.isArray(val.menuItemIds)) { nextSmpId = key; }
 
         if (sMap.has(key)) {
           nextSvcId = key
@@ -995,12 +998,73 @@ export default function DispatchManagementPage() {
           }
         }
 
-        walk(val, nextSvcId, nextSvcName, nextSubId, nextSubName)
+        walk(val, nextSvcId, nextSvcName, nextSubId, nextSubName, nextSmpId)
       }
     }
 
     walk(dayData)
     return results
+  }
+
+  const resolveItemPortionAndPreQty = (
+    dish: { itemId: string; subMealPlanId?: string },
+    recipe: any,
+    companyId: string,
+    buildingId: string | undefined,
+    dateStr: string,
+    companyMg: number,
+    smpMap: Map<string, any>,
+    assignments: any[]
+  ): { unit: "Pcs" | "Kg"; portionPerPax: number; preFilledQty: number } => {
+    const isPiece = Boolean(
+      recipe?.isPiece === 1 ||
+      recipe?.isPiece === true ||
+      recipe?.isPiece === "1" ||
+      recipe?.unit === "Pcs" ||
+      recipe?.unit === "pcs"
+    )
+    const unit: "Pcs" | "Kg" = isPiece ? "Pcs" : "Kg"
+
+    let configuredPreQty: number | undefined = undefined
+    try {
+      const dateObj = new Date(dateStr + "T00:00:00")
+      const dayLower = dateObj.toLocaleDateString("en-US", { weekday: "long" }).toLowerCase()
+      const dayCap = dayLower.charAt(0).toUpperCase() + dayLower.slice(1)
+      const compAssign = (assignments || []).find((a: any) =>
+        a.companyId === companyId && (!buildingId || a.buildingId === buildingId)
+      )
+      const daySvcs = compAssign?.weekStructure?.[dayLower] || compAssign?.weekStructure?.[dayCap] || []
+      if (dish.subMealPlanId && daySvcs.length > 0) {
+        for (const s of daySvcs) {
+          for (const ss of s.subServices || []) {
+            for (const mp of ss.mealPlans || []) {
+              const smp = mp.subMealPlans?.find((x: any) => x.subMealPlanId === dish.subMealPlanId)
+              if (smp) {
+                const val = isPiece ? smp.preQtyPiece : smp.preQtyKg
+                if (val !== undefined && val !== null && val > 0) {
+                  configuredPreQty = val
+                  break
+                }
+              }
+            }
+            if (configuredPreQty) break
+          }
+          if (configuredPreQty) break
+        }
+      }
+    } catch (e) {
+      console.error("Error matching structure assignment:", e)
+    }
+
+    const portionPerPax = (configuredPreQty && configuredPreQty > 0)
+      ? configuredPreQty
+      : (isPiece ? 1 : (recipe?.inGram ? recipe.inGram : 0.15))
+
+    const preFilledQty = isPiece
+      ? Math.round((companyMg || 0) * portionPerPax)
+      : parseFloat(((companyMg || 0) * portionPerPax).toFixed(1))
+
+    return { unit, portionPerPax, preFilledQty }
   }
 
   // Load dispatch document for a specific date
@@ -1010,7 +1074,7 @@ export default function DispatchManagementPage() {
     passedSMap?: Map<string, Service>,
     passedSSMap?: Map<string, SubService>,
     passedRMap?: Map<string, any>,
-    passedComps?: { id: string; name: string }[]
+    passedComps?: { id: string; name: string }[], passedSmpMap?: Map<string, SubMealPlan>, passedAssignments?: any[]
   ) => {
     try {
       setLoading(true)
@@ -1021,7 +1085,7 @@ export default function DispatchManagementPage() {
       const curSMap = passedSMap || servicesMap
       const curSSMap = passedSSMap || subServicesMap
       const curRMap = passedRMap || recipeMap
-      const curComps = passedComps || allCompanies
+      const curComps = passedComps || allCompanies; const curSmpMap = passedSmpMap || subMealPlansMap; const curAssignments = passedAssignments || structureAssignments;
 
       if (docSnap.exists()) {
         const data = docSnap.data() as DailyDispatchDocument
@@ -1045,7 +1109,7 @@ export default function DispatchManagementPage() {
         setDispatchStatus(data.status || "draft")
       } else {
         // No saved dispatch yet: auto-populate from companyMenus with service & subService hierarchy
-        await autoPopulateFromMenus(dateStr, false, curItemMap, curSMap, curSSMap, curRMap, curComps)
+        await autoPopulateFromMenus(dateStr, false, curItemMap, curSMap, curSSMap, curRMap, curComps, curSmpMap, curAssignments)
       }
     } catch (err) {
       console.error("Error loading daily dispatch:", err)
@@ -1062,7 +1126,7 @@ export default function DispatchManagementPage() {
     passedSMap?: Map<string, Service>,
     passedSSMap?: Map<string, SubService>,
     passedRMap?: Map<string, any>,
-    passedComps?: { id: string; name: string }[]
+    passedComps?: { id: string; name: string }[], passedSmpMap?: Map<string, SubMealPlan>, passedAssignments?: any[]
   ) => {
     try {
       setIsAutoLoading(true)
@@ -1070,7 +1134,7 @@ export default function DispatchManagementPage() {
       const curSMap = passedSMap || servicesMap
       const curSSMap = passedSSMap || subServicesMap
       const curRMap = passedRMap || recipeMap
-      const curComps = passedComps || allCompanies
+      const curComps = passedComps || allCompanies; const curSmpMap = passedSmpMap || subMealPlansMap; const curAssignments = passedAssignments || structureAssignments;
 
       // Query companyMenus that cover this date
       const q = query(
@@ -1081,20 +1145,35 @@ export default function DispatchManagementPage() {
       
       const newCompanyDispatches: CompanyDispatch[] = []
 
+      const dateObj = new Date(dateStr + "T00:00:00")
+      const dayLower = dateObj.toLocaleDateString("en-US", { weekday: "long" }).toLowerCase()
+      const dayCap = dayLower.charAt(0).toUpperCase() + dayLower.slice(1)
+
       snap.docs.forEach(docSnap => {
         const data = docSnap.data()
         // Check if date is within range
         if (data.endDate && data.endDate >= dateStr && data.menuData && data.menuData[dateStr]) {
-          const extractedDishes = extractHierarchicalDishes(data.menuData[dateStr], curSMap, curSSMap)
+          const extractedDishes = extractHierarchicalDishes(data.menuData[dateStr], curSMap, curSSMap, curSmpMap)
           
           if (extractedDishes.length > 0) {
+            const compId = data.companyId || docSnap.id
+            const bldId = data.buildingId || ""
+            const compAssign = (curAssignments || []).find((a: any) =>
+              a.companyId === compId &&
+              (!bldId || !a.buildingId || a.buildingId === bldId)
+            )
+            const configuredDailyMg = compAssign?.dailyMG?.[dayLower] ?? compAssign?.dailyMG?.[dayCap]
+            const companyPax = (configuredDailyMg !== undefined && configuredDailyMg > 0)
+              ? configuredDailyMg
+              : (data.mg || 100)
+
             const items: DispatchMenuItem[] = extractedDishes.map((dish, idx) => {
               const menuItem = curItemMap.get(dish.itemId)
               const dishName = menuItem?.name || `Dish #${dish.itemId.slice(0, 6)}`
               
               // Find matching recipe for portion weight and estimated cost
               const recipe = curRMap.get(dish.itemId) || curRMap.get(dishName.trim().toUpperCase())
-              const portionWeight = recipe?.inGram ? recipe.inGram : 0.15 // default 150g
+              const resolved = resolveItemPortionAndPreQty(dish, recipe, compId, bldId, dateStr, companyPax, curSmpMap, curAssignments)
 
               return {
                 id: `item_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
@@ -1105,20 +1184,22 @@ export default function DispatchManagementPage() {
                 serviceName: dish.serviceName || "General",
                 subServiceId: dish.subServiceId || "",
                 subServiceName: dish.subServiceName || "",
-                quantity: 0,
-                unit: recipe?.isPiece ? "Pcs" : "Kg",
-                portionPerPax: portionWeight,
+                subMealPlanId: dish.subMealPlanId || "",
+
+                unit: resolved.unit,
+                quantity: resolved.preFilledQty,
+                portionPerPax: resolved.portionPerPax,
                 recipeId: recipe?.id,
                 recipeName: recipe?.name
               }
             })
 
             newCompanyDispatches.push({
-              companyId: data.companyId || docSnap.id,
+              companyId: compId,
               companyName: data.companyName || "Unknown Company",
-              buildingId: data.buildingId || "",
+              buildingId: bldId,
               buildingName: data.buildingName || "",
-              mg: 100, // default MG
+              mg: companyPax,
               items: items
             })
           }
@@ -1129,10 +1210,12 @@ export default function DispatchManagementPage() {
       if (newCompanyDispatches.length === 0 && curComps.length > 0) {
         const sampleComps = curComps.slice(0, 3)
         sampleComps.forEach(c => {
+          const compAssign = (curAssignments || []).find((a: any) => a.companyId === c.id)
+          const configuredDailyMg = compAssign?.dailyMG?.[dayLower] ?? compAssign?.dailyMG?.[dayCap]
           newCompanyDispatches.push({
             companyId: c.id,
             companyName: c.name,
-            mg: 100,
+            mg: (configuredDailyMg !== undefined && configuredDailyMg > 0) ? configuredDailyMg : 100,
             items: []
           })
         })
@@ -1141,8 +1224,8 @@ export default function DispatchManagementPage() {
       setCompaniesDispatch(newCompanyDispatches)
       if (showToast) {
         toast({
-          title: "Menus Loaded",
-          description: `Loaded scheduled menus with services & sub-services for ${newCompanyDispatches.length} companies on ${dateStr}.`
+          title: "Menus & Daily MG Loaded",
+          description: `Loaded scheduled menus with ${dayCap}'s MG & portions for ${newCompanyDispatches.length} companies on ${dateStr}.`
         })
       }
     } catch (err) {
@@ -1171,23 +1254,49 @@ export default function DispatchManagementPage() {
   const handleAutoCalcQuantities = useCallback((companyIdx: number) => {
     setCalculatingCompanyIdx(companyIdx)
     setTimeout(() => {
+      const dateObj = new Date(selectedDate + "T00:00:00")
+      const dayLower = dateObj.toLocaleDateString("en-US", { weekday: "long" }).toLowerCase()
+      const dayCap = dayLower.charAt(0).toUpperCase() + dayLower.slice(1)
+
       setCompaniesDispatch(prev => {
         const copy = [...prev]
         const comp = copy[companyIdx]
         if (!comp) return prev
-        const mg = comp.mg || 0
+
+        const compAssign = (structureAssignments || []).find((a: any) =>
+          a.companyId === comp.companyId &&
+          (!comp.buildingId || !a.buildingId || a.buildingId === comp.buildingId)
+        )
+        const configuredDailyMg = compAssign?.dailyMG?.[dayLower] ?? compAssign?.dailyMG?.[dayCap]
+        const mg = (comp.mg && comp.mg > 0) ? comp.mg : ((configuredDailyMg !== undefined && configuredDailyMg > 0) ? configuredDailyMg : 100)
 
         const updatedItems = comp.items.map(it => {
-          // Suggest quantity = MG * portion (rounded to 1 decimal place)
-          const calcQty = parseFloat((mg * (it.portionPerPax || 0.15)).toFixed(1))
+          const isPiece = it.unit === "Pcs"
+          let portion = it.portionPerPax
+          if (!portion) {
+            const res = resolveItemPortionAndPreQty(
+              { itemId: it.menuItemId, subMealPlanId: it.subMealPlanId },
+              recipeMap.get(it.menuItemId) || (it.recipeName ? recipeMap.get(it.recipeName.trim().toUpperCase()) : undefined),
+              comp.companyId,
+              comp.buildingId,
+              selectedDate,
+              mg,
+              subMealPlansMap,
+              structureAssignments
+            )
+            portion = res.portionPerPax
+          }
+          const calcQty = isPiece ? Math.round(mg * (portion || 1)) : parseFloat((mg * (portion || 0.15)).toFixed(1))
           return {
             ...it,
+            portionPerPax: portion,
             quantity: calcQty > 0 ? calcQty : 1
           }
         })
 
         copy[companyIdx] = {
           ...comp,
+          mg,
           items: updatedItems
         }
         return copy
@@ -1199,24 +1308,51 @@ export default function DispatchManagementPage() {
         description: `Auto-filled recommended quantities based on MG.`
       })
     }, 60)
-  }, [])
+  }, [selectedDate, structureAssignments, recipeMap, subMealPlansMap])
 
   // Auto-calculate suggested quantities for ALL companies
   const handleAutoCalcAll = () => {
     setIsCalculating(true)
     setTimeout(() => {
+      const dateObj = new Date(selectedDate + "T00:00:00")
+      const dayLower = dateObj.toLocaleDateString("en-US", { weekday: "long" }).toLowerCase()
+      const dayCap = dayLower.charAt(0).toUpperCase() + dayLower.slice(1)
+
       setCompaniesDispatch(prev => {
         return prev.map(comp => {
-          const mg = comp.mg || 0
+          const compAssign = (structureAssignments || []).find((a: any) =>
+            a.companyId === comp.companyId &&
+            (!comp.buildingId || !a.buildingId || a.buildingId === comp.buildingId)
+          )
+          const configuredDailyMg = compAssign?.dailyMG?.[dayLower] ?? compAssign?.dailyMG?.[dayCap]
+          const mg = (comp.mg && comp.mg > 0) ? comp.mg : ((configuredDailyMg !== undefined && configuredDailyMg > 0) ? configuredDailyMg : 100)
+
           const updatedItems = comp.items.map(it => {
-            const calcQty = parseFloat((mg * (it.portionPerPax || 0.15)).toFixed(1))
+            const isPiece = it.unit === "Pcs"
+            let portion = it.portionPerPax
+            if (!portion) {
+              const res = resolveItemPortionAndPreQty(
+                { itemId: it.menuItemId, subMealPlanId: it.subMealPlanId },
+                recipeMap.get(it.menuItemId) || (it.recipeName ? recipeMap.get(it.recipeName.trim().toUpperCase()) : undefined),
+                comp.companyId,
+                comp.buildingId,
+                selectedDate,
+                mg,
+                subMealPlansMap,
+                structureAssignments
+              )
+              portion = res.portionPerPax
+            }
+            const calcQty = isPiece ? Math.round(mg * (portion || 1)) : parseFloat((mg * (portion || 0.15)).toFixed(1))
             return {
               ...it,
+              portionPerPax: portion,
               quantity: calcQty > 0 ? calcQty : 1
             }
           })
           return {
             ...comp,
+            mg,
             items: updatedItems
           }
         })
@@ -1224,8 +1360,8 @@ export default function DispatchManagementPage() {
 
       setIsCalculating(false)
       toast({
-        title: "All Quantities Calculated!",
-        description: "Populated recommended dispatch quantities for all companies based on MG."
+        title: "All Quantities Batch-Calculated!",
+        description: `Batch calculated recommended dispatch quantities for all companies based on ${dayCap}'s MG & structure portions.`
       })
     }, 100)
   }
@@ -1662,16 +1798,21 @@ export default function DispatchManagementPage() {
             Day Cost & Procurement
           </Button>
 
-          {/* Auto Populate Button */}
+          {/* Pre-fill & Batch Calculate Button */}
           <Button
-            variant="outline"
+            variant="default"
             size="sm"
             onClick={() => autoPopulateFromMenus(selectedDate, true)}
-            disabled={isAutoLoading}
-            className="h-10 text-xs gap-1.5"
+            disabled={isAutoLoading || isCalculating}
+            className="h-10 text-xs gap-2 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-700 hover:to-orange-700 text-white shadow-sm font-semibold"
+            title="Pre-load daily MG and portions from Meal Plan Structure and batch-calculate all recommended quantities"
           >
-            <Sparkles className={`h-4 w-4 text-amber-500 ${isAutoLoading ? "animate-spin" : ""}`} />
-            Auto-Fill Scheduled Menus
+            {isAutoLoading ? (
+              <Loader2 className="h-4 w-4 animate-spin text-white" />
+            ) : (
+              <Sparkles className="h-4 w-4 text-amber-200" />
+            )}
+            {isAutoLoading ? "Pre-filling & Calculating..." : "Pre-fill & Auto-Calculate Day"}
           </Button>
 
           {/* Add Company Button */}
@@ -1795,11 +1936,12 @@ export default function DispatchManagementPage() {
             <div className="flex items-center justify-center gap-3 pt-2">
               <Button
                 size="sm"
-                className="bg-orange-600 hover:bg-orange-700 text-white gap-1.5"
+                className="bg-orange-600 hover:bg-orange-700 text-white gap-1.5 font-semibold"
                 onClick={() => autoPopulateFromMenus(selectedDate, true)}
+                disabled={isAutoLoading}
               >
-                <Sparkles className="h-4 w-4" />
-                Auto-Fill Scheduled Menus
+                {isAutoLoading ? <Loader2 className="h-4 w-4 animate-spin text-white" /> : <Sparkles className="h-4 w-4" />}
+                {isAutoLoading ? "Pre-filling & Calculating..." : "Pre-fill & Auto-Calculate Day"}
               </Button>
               <Button
                 variant="outline"
@@ -1951,7 +2093,7 @@ export default function DispatchManagementPage() {
                         </TableHeader>
                         <TableBody>
                           {company.items.map((it, itemIdx) => {
-                            const suggestedQty = parseFloat(((company.mg || 0) * (it.portionPerPax || 0.15)).toFixed(1))
+                            const suggestedQty = (it.unit === "Pcs" ? Math.round((company.mg || 0) * (it.portionPerPax || 1)) : parseFloat(((company.mg || 0) * (it.portionPerPax || 0.15)).toFixed(1)))
 
                             return (
                               <TableRow key={it.id || itemIdx} className="text-xs hover:bg-slate-50/60">
@@ -2010,7 +2152,7 @@ export default function DispatchManagementPage() {
 
                                 {/* Portion / Pax */}
                                 <TableCell className="text-center font-mono">
-                                  {it.portionPerPax > 0 ? `${(it.portionPerPax * 1000).toFixed(0)}g / pax` : "-"}
+                                  {it.portionPerPax > 0 ? (it.unit === "Pcs" ? `${it.portionPerPax} Pcs / pax` : `${(it.portionPerPax * 1000).toFixed(0)}g / pax`) : "-"}
                                 </TableCell>
 
                                 {/* Suggested Quantity */}
@@ -2572,11 +2714,12 @@ export default function DispatchManagementPage() {
                 <p className="text-base font-semibold text-slate-300">No companies in grid for {selectedDate}</p>
                 <Button
                   size="sm"
-                  className="bg-orange-600 hover:bg-orange-700 text-white"
+                  className="bg-orange-600 hover:bg-orange-700 text-white gap-1.5 font-semibold"
                   onClick={() => autoPopulateFromMenus(selectedDate, true)}
+                  disabled={isAutoLoading}
                 >
-                  <Sparkles className="h-4 w-4 mr-1.5" />
-                  Auto-Fill Scheduled Menus
+                  {isAutoLoading ? <Loader2 className="h-4 w-4 animate-spin text-white" /> : <Sparkles className="h-4 w-4 mr-1.5" />}
+                  {isAutoLoading ? "Pre-filling & Calculating..." : "Pre-fill & Auto-Calculate Day"}
                 </Button>
               </div>
             ) : (
@@ -2813,7 +2956,7 @@ export default function DispatchManagementPage() {
 }
 
 // ─── Archived Legacy Card ───
-function _ArchivedLegacyCard({ company, compIdx, handleRemoveCompany, handleUpdateMG, handleAutoCalcQuantities, calculatingCompanyIdx, handleOpenAddItem, groups, modalServiceFilter, recipeMap, expandAllRecipes, expandedRecipeIds, toggleRecipeExpand, handleRemoveItem, handleUpdateItemQuantity, handleUpdateItemUnit, compTotalKg }: any) {
+function _ArchivedLegacyCard({ company, compIdx, handleRemoveCompany, handleUpdateMG, handleAutoCalcQuantities, calculatingCompanyIdx, handleOpenAddItem, groups, modalServiceFilter, recipeMap, expandAllRecipes, expandedRecipeIds, toggleRecipeExpand, handleRemoveItem, handleUpdateItemQuantity, handleUpdateItemUnit, compTotalKg, getDishCostInfo, selectedDate }: any) {
   return (
                     <div
                       key={"modal_comp_" + company.companyId + compIdx}
@@ -2914,7 +3057,7 @@ function _ArchivedLegacyCard({ company, compIdx, handleRemoveCompany, handleUpda
                             )}
                           </div>
                         ) : (
-                          groups.map((grp, grpIdx) => (
+                          groups.map((grp: any, grpIdx: any) => (
                             <div key={grp.serviceName + grp.subServiceName + grpIdx} className="space-y-1.5">
                               {/* Service & Sub-Service Sticky Group Header */}
                               <div className="sticky top-0 z-10 bg-slate-850/95 backdrop-blur border border-slate-700/80 rounded px-2.5 py-1 flex items-center justify-between text-xs shadow-xs">
@@ -2936,8 +3079,8 @@ function _ArchivedLegacyCard({ company, compIdx, handleRemoveCompany, handleUpda
 
                               {/* Dishes in this Service & Sub-Service */}
                               <div className="space-y-2">
-                                {grp.items.map(({ it, originalIndex }) => {
-                                  const suggestedQty = parseFloat(((company.mg || 0) * (it.portionPerPax || 0.15)).toFixed(1))
+                                {grp.items.map(({ it, originalIndex }: any) => {
+                                  const suggestedQty = (it.unit === "Pcs" ? Math.round((company.mg || 0) * (it.portionPerPax || 1)) : parseFloat(((company.mg || 0) * (it.portionPerPax || 0.15)).toFixed(1)))
                                   const linkedRecipe = (it.recipeId ? recipeMap.get(it.recipeId) : null) || 
                                     recipeMap.get(it.menuItemId) || 
                                     recipeMap.get(it.name.trim().toUpperCase())
@@ -2959,7 +3102,7 @@ function _ArchivedLegacyCard({ company, compIdx, handleRemoveCompany, handleUpda
                                           <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mt-0.5 flex-wrap">
                                             <span className="text-slate-500">{it.category || "Dish"}</span>
                                             <span>&bull;</span>
-                                            <span>Portion: {(it.portionPerPax * 1000).toFixed(0)}g</span>
+                                            <span>Portion: {it.unit === "Pcs" ? `${it.portionPerPax} Pcs/pax` : `${(it.portionPerPax * 1000).toFixed(0)}g`}</span>
                             {costInfo.unitCost > 0 && (
                               <>
                                 <span>&bull;</span>
@@ -2996,7 +3139,7 @@ function _ArchivedLegacyCard({ company, compIdx, handleRemoveCompany, handleUpda
                                                 <div className="mt-1.5 p-2 rounded bg-slate-900 border border-slate-800 text-[10px] space-y-1">
                                                   <div className="text-[10px] text-amber-300 font-semibold flex items-center justify-between">
                                                     <span>Ingredients Breakdown:</span>
-                                                    <span className="text-slate-400 font-mono">Portion: {(it.portionPerPax * 1000).toFixed(0)}g</span>
+                                                    <span className="text-slate-400 font-mono">Portion: {it.unit === "Pcs" ? `${it.portionPerPax} Pcs/pax` : `${(it.portionPerPax * 1000).toFixed(0)}g`}</span>
                                                   </div>
                                                   <div className="flex flex-wrap gap-1 pt-0.5">
                                                     {linkedRecipe.ingredients.map((ing: any, iIdx: number) => (

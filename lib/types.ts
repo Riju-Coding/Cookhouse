@@ -46,7 +46,9 @@ export interface SubMealPlan {
   mealPlanId: string
   status?: string
   order?: number
-  isRepeatPlan?: boolean; 
+  isRepeatPlan?: boolean; defaultItemId?: string; 
+  defaultPieceQty?: number;
+  defaultKgQty?: number;
 }
 
 export interface MenuItemChange {
