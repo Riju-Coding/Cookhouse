@@ -199,13 +199,21 @@ export default function CompanyMenusPage() {
           <Link href="/combined-menus"><Button variant="outline" size="sm"><ArrowLeft className="h-4 w-4 mr-2" />Back</Button></Link>
           <h1 className="text-2xl font-bold text-gray-900">Company-wise Menus</h1>
         </div>
-        <Button 
-          onClick={() => { setEditingRecurringMenu(null); setRecurringModalOpen(true); }}
-          className="gap-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm shadow-blue-500/20"
-        >
-          <Repeat className="h-4 w-4" />
-          + Create 4-Week Recurring Menu
-        </Button>
+        <div className="flex items-center gap-2.5">
+          <Link href="/admin/company-menus/excel-upload">
+            <Button className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm">
+              <Sparkles className="h-4 w-4" />
+              AI Excel Upload &amp; Reverse Combined
+            </Button>
+          </Link>
+          <Button 
+            onClick={() => { setEditingRecurringMenu(null); setRecurringModalOpen(true); }}
+            className="gap-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm shadow-blue-500/20"
+          >
+            <Repeat className="h-4 w-4" />
+            + Create 4-Week Recurring Menu
+          </Button>
+        </div>
       </div>
 
       <Card className="bg-slate-50 border-slate-200">

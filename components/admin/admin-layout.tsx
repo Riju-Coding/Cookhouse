@@ -85,6 +85,7 @@ const navigation = [
   { name: "Menu Tracker", href: "/admin/updations", icon: Building2, category: "menu-management" },
   { name: "Company Wise Menu", href: "/admin/company-menus", icon: Building,
   FileSignature, category: "menu-management" },
+  { name: "Excel Company Menu Upload", href: "/admin/company-menus/excel-upload", icon: Upload, category: "menu-management" },
   { name: "Presentation", href: "/admin/presentation", icon: MonitorUp, category: "menu-management" },
   { name: "Corporate Deck (PDF)", href: "/admin/corporate-deck", icon: FileText, category: "menu-management" },
   { name: "Menu Planning Rules", href: "/admin/menu-planning-rules", icon: Settings, category: "menu-management" },
