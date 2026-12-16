@@ -15,8 +15,7 @@ import {
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
-import { collection, getDocs, query, where, writeBatch, doc } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3BatchCommit, phase3GetDocs, type Phase3Filter } from "@/lib/legacy-phase3-client"
 import Link from "next/link"
 import { useSearchParams, useRouter, usePathname } from 'next/navigation'
 import { MenuViewModal } from "@/components/menu-view-modal"
@@ -118,26 +117,22 @@ export default function CompanyMenusPage() {
       const { clearCacheKey } = await import("@/lib/services")
       clearCacheKey("companyMenus-")
       
-      const constraints: any[] = []
-      
+      const constraints: Phase3Filter[] = []
+
       if (combinedMenuIdParam) {
-        constraints.push(where("combinedMenuId", "==", combinedMenuIdParam))
+        constraints.push({ field: "combinedMenuId", operator: "==", value: combinedMenuIdParam })
       }
-      
+
       // Entity Scoping
       if (entityType === "company_user" && entityId) {
-        constraints.push(where("companyId", "==", entityId))
+        constraints.push({ field: "companyId", operator: "==", value: entityId })
       } else if (entityType === "vendor_staff" && assignedCompanyIds.length > 0) {
-        // If many companies, we might need multiple queries or use in operator
         if (assignedCompanyIds.length <= 10) {
-            constraints.push(where("companyId", "in", assignedCompanyIds))
+          constraints.push({ field: "companyId", operator: "in", value: assignedCompanyIds })
         }
       }
 
-      let q = query(collection(db, "companyMenus"), ...constraints)
-      const snapshot = await getDocs(q)
-      
-      let menusData = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as CompanyMenu)
+      let menusData = await phase3GetDocs<CompanyMenu>("companyMenus", constraints)
       console.log("DEBUG [CompanyMenus]: Fetched from DB length:", menusData.length, "Data:", menusData);
       
       // Client side secondary filter for safety
@@ -620,10 +615,13 @@ export default function CompanyMenusPage() {
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={async () => {
               if (!groupToDelete) return; setIsDeleting(true);
-              const batch = writeBatch(db);
-              groupToDelete.menus.forEach(m => batch.delete(doc(db, "companyMenus", m.id)));
-              if (!groupToDelete.id.includes("_")) batch.delete(doc(db, "combinedMenus", groupToDelete.id));
-              await batch.commit(); loadCompanyMenus(); setDeleteAlertOpen(false); setDetailsModalOpen(false); setIsDeleting(false);
+              const ops = [
+                ...groupToDelete.menus.map(m => ({ op: "delete" as const, collection: "companyMenus", id: m.id })),
+                ...(!groupToDelete.id.includes("_")
+                  ? [{ op: "delete" as const, collection: "combinedMenus", id: groupToDelete.id }]
+                  : []),
+              ];
+              await phase3BatchCommit(ops); loadCompanyMenus(); setDeleteAlertOpen(false); setDetailsModalOpen(false); setIsDeleting(false);
             }} className="bg-red-600">Delete</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

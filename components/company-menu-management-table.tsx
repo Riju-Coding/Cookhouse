@@ -2,8 +2,7 @@
 
 import { useState, useEffect } from "react"
 import { useRouter } from "next/navigation"
-import { getDocs, collection, deleteDoc, doc } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3DeleteDoc, phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -58,10 +57,10 @@ export default function CompanyMenuManagementTable() {
   const loadData = async () => {
     try {
       setLoading(true)
-      const companiesSnap = await getDocs(collection(db, "companies"))
-      const companiesData = companiesSnap.docs.map((doc) => ({
-        id: doc.id,
-        name: doc.data().name,
+      const companiesRaw = await phase3GetDocs<any>("companies")
+      const companiesData = companiesRaw.map((c) => ({
+        id: c.id,
+        name: c.name,
       })) as Company[]
       setCompanies(companiesData)
 
@@ -77,13 +76,9 @@ export default function CompanyMenuManagementTable() {
 
   const loadMenusByCompany = async (companyId: string) => {
     try {
-      const menusSnap = await getDocs(collection(db, "companyMenus"))
-      const menusData = menusSnap.docs
-        .map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }))
-        .filter((menu: any) => menu.companyId === companyId) as CompanyMenu[]
+      const menusData = await phase3GetDocs<CompanyMenu>("companyMenus", [
+        { field: "companyId", operator: "==", value: companyId },
+      ])
       setMenus(menusData)
     } catch (error) {
       console.error("Error loading menus:", error)
@@ -93,7 +88,7 @@ export default function CompanyMenuManagementTable() {
   const handleDelete = async (id: string) => {
     try {
       setDeleting(id)
-      await deleteDoc(doc(db, "companyMenus", id))
+      await phase3DeleteDoc("companyMenus", id)
       setMenus(menus.filter((m) => m.id !== id))
     } catch (error) {
       console.error("Error deleting menu:", error)

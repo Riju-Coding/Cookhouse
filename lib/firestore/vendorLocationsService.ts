@@ -1,17 +1,4 @@
-import { db } from "@/lib/firebase";
-import {
-  collection,
-  getDocs,
-  addDoc,
-  doc,
-  updateDoc,
-  deleteDoc,
-  serverTimestamp,
-  query,
-  where,
-  orderBy,
-  getDoc,
-} from "firebase/firestore";
+import { phase3AddDoc, phase3DeleteDoc, phase3GetDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client";
 
 export type VendorLocationType =
   | "base_kitchen"
@@ -41,7 +28,6 @@ export interface VendorLocation {
 }
 
 const COLLECTION_NAME = "vendorLocations";
-const vendorLocationsCollection = collection(db, COLLECTION_NAME);
 
 export const DEFAULT_DEPARTMENTS = [
   "Main Kitchen",
@@ -58,30 +44,15 @@ export const DEFAULT_DEPARTMENTS = [
 
 export const vendorLocationsService = {
   getAll: async (): Promise<VendorLocation[]> => {
-    const q = query(vendorLocationsCollection, orderBy("name"));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map((docSnap) => ({
-      id: docSnap.id,
-      ...docSnap.data(),
-    })) as VendorLocation[];
+    return phase3GetDocs<VendorLocation>(COLLECTION_NAME, undefined, { field: "name", dir: "asc" });
   },
 
   getByVendorId: async (vendorId: string): Promise<VendorLocation[]> => {
-    const q = query(vendorLocationsCollection, where("vendorId", "==", vendorId));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map((docSnap) => ({
-      id: docSnap.id,
-      ...docSnap.data(),
-    })) as VendorLocation[];
+    return phase3GetDocs<VendorLocation>(COLLECTION_NAME, [{ field: "vendorId", operator: "==", value: vendorId }]);
   },
 
   getById: async (id: string): Promise<VendorLocation | null> => {
-    const docRef = doc(db, COLLECTION_NAME, id);
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as VendorLocation;
-    }
-    return null;
+    return phase3GetDoc<VendorLocation>(COLLECTION_NAME, id);
   },
 
   add: async (data: Omit<VendorLocation, "id" | "createdAt" | "updatedAt">) => {
@@ -90,25 +61,16 @@ export const vendorLocationsService = {
       radius: Number(data.radius) || 150,
       departments: data.departments?.length ? data.departments : DEFAULT_DEPARTMENTS,
       status: data.status || "active",
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
     };
-    const res = await addDoc(vendorLocationsCollection, payload);
-    return res.id;
+    return phase3AddDoc(COLLECTION_NAME, payload);
   },
 
   update: async (id: string, data: Partial<Omit<VendorLocation, "id">>) => {
-    const docRef = doc(db, COLLECTION_NAME, id);
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    };
-    return await updateDoc(docRef, payload);
+    return phase3UpdateDoc(COLLECTION_NAME, id, data);
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, COLLECTION_NAME, id);
-    return await deleteDoc(docRef);
+    return phase3DeleteDoc(COLLECTION_NAME, id);
   },
 
   /**

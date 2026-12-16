@@ -2,8 +2,8 @@
 
 import React, { useState, useEffect, useMemo } from "react"
 import Link from "next/link"
-import { db } from "@/lib/firebase"
-import { collection, getDocs } from "firebase/firestore"
+import { legacyIamFetch } from "@/lib/legacy-iam-client"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { complianceTemplatesService, type ComplianceTemplate, type ComplianceTemplateType } from "@/lib/firestore/complianceTemplatesService"
 import { complianceTemplateFieldsService } from "@/lib/firestore/complianceTemplateFieldsService"
 import { complianceRecordsService, type ComplianceRecord } from "@/lib/firestore/complianceRecordsService"
@@ -133,21 +133,21 @@ export default function ComplianceDashboardPage() {
         formsRes,
         recentRecords,
         pendingRecords,
-        vSnap,
-        cSnap,
-        bSnap,
-        cafeSnap,
-        rSnap
+        vendorsData,
+        companiesData,
+        buildingsData,
+        cafesData,
+        rolesRes
       ] = await Promise.all([
         complianceTemplatesService.getAll().catch(() => []),
         complianceFormsService.getAll().catch(() => []),
         complianceRecordsService.getRecent(50).catch(() => []),
         complianceRecordsService.getPending().catch(() => []),
-        getDocs(collection(db, 'vendors')),
-        getDocs(collection(db, 'companies')),
-        getDocs(collection(db, 'buildings')),
-        getDocs(collection(db, 'cafetarias')),
-        getDocs(collection(db, 'roles')),
+        phase3GetDocs("vendors"),
+        phase3GetDocs("companies"),
+        phase3GetDocs("buildings"),
+        phase3GetDocs("cafetarias"),
+        legacyIamFetch<{ roles: any[] }>("/api/v1/iam/legacy/roles").catch(() => ({ roles: [] })),
       ])
       setTemplates(templatesRes)
       setLegacyForms(formsRes)
@@ -157,12 +157,12 @@ export default function ComplianceDashboardPage() {
       pendingRecords.forEach(r => allRecordsMap.set(r.id, r))
       recentRecords.forEach(r => allRecordsMap.set(r.id, r))
       let mergedRecords = Array.from(allRecordsMap.values()).sort((a, b) => {
-        const timeA = a.date ? new Date(a.date).getTime() : (a.createdAt?.toMillis ? a.createdAt.toMillis() : 0);
-        const timeB = b.date ? new Date(b.date).getTime() : (b.createdAt?.toMillis ? b.createdAt.toMillis() : 0);
+        const timeA = a.date ? new Date(a.date).getTime() : (a.createdAt?.toMillis ? a.createdAt.toMillis() : (a.createdAt ? new Date(a.createdAt).getTime() : 0));
+        const timeB = b.date ? new Date(b.date).getTime() : (b.createdAt?.toMillis ? b.createdAt.toMillis() : (b.createdAt ? new Date(b.createdAt).getTime() : 0));
         return timeB - timeA;
       })
 
-      let allCompanies = cSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+      let allCompanies = [...companiesData]
 
       // --- DATA ISOLATION ---
       // 1. Filter by Company IDs if assigned
@@ -213,11 +213,11 @@ export default function ComplianceDashboardPage() {
       }
       
       setRecords(mergedRecords)
-      setVendors(vSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setVendors(vendorsData)
       setCompanies(allCompanies)
-      setBuildings(bSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setCafeterias(cafeSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setRoles(rSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setBuildings(buildingsData)
+      setCafeterias(cafesData)
+      setRoles(rolesRes?.roles || [])
     } catch (error) {
       console.error(error)
       toast({ title: "Error", description: "Failed to load compliance data", variant: "destructive" })

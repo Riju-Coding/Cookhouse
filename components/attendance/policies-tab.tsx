@@ -6,8 +6,7 @@ import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Shield, Save } from "lucide-react"
-import { db } from "@/lib/firebase"
-import { doc, updateDoc, serverTimestamp } from "firebase/firestore"
+import { phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { toast } from "@/hooks/use-toast"
 
 export function PoliciesTab({ companies, fetchAll }: { companies: any[], fetchAll: () => void }) {
@@ -57,9 +56,8 @@ export function PoliciesTab({ companies, fetchAll }: { companies: any[], fetchAl
     if (!selectedCompanyId) return
     setSaving(true)
     try {
-      await updateDoc(doc(db, "companies", selectedCompanyId), {
+      await phase3UpdateDoc("companies", selectedCompanyId, {
         attendancePolicy: policy,
-        updatedAt: serverTimestamp()
       })
       toast({
         title: "Policies Saved",

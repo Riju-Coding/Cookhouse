@@ -34,6 +34,11 @@ import {
   defaultsService,
   gpService,
   subGpService,
+  ALL_RATE_UNITS,
+  isPackContainerUnit,
+  normalizePackRateToStandard,
+  parsePackSizeFromText,
+  type PackNetUnit,
 } from "@/lib/firestore"
 
 interface IngredientsFormProps {
@@ -193,26 +198,40 @@ export function IngredientsForm({ isOpen, onClose, onSubmit, editingItem, loadin
   const handleSubmit = async () => {
     try {
       setError("")
-      const submissionData = { ...formData }
-      const enteredPrice = submissionData.price ?? (submissionData as any).rate ?? (submissionData as any).cost
+      const submissionData: any = { ...formData }
+      const rawPackQty = Number(submissionData.packNetQty)
+      if (Number.isFinite(rawPackQty) && rawPackQty > 0) {
+        submissionData.packNetQty = rawPackQty
+        submissionData.packNetUnit = submissionData.packNetUnit || "Gm"
+      } else {
+        delete submissionData.packNetQty
+        delete submissionData.packNetUnit
+      }
+
+      const enteredPrice = submissionData.price ?? submissionData.rate ?? submissionData.cost
       if (enteredPrice !== undefined && enteredPrice !== null && enteredPrice !== "") {
         submissionData.price = Number(enteredPrice)
-        ;(submissionData as any).rate = Number(enteredPrice)
-        ;(submissionData as any).cost = Number(enteredPrice)
+        submissionData.rate = Number(enteredPrice)
+        submissionData.cost = Number(enteredPrice)
         if (!submissionData.priceHistory || submissionData.priceHistory.length === 0) {
           submissionData.priceEffectiveDate = submissionData.priceEffectiveDate || new Date().toISOString().split("T")[0]
           submissionData.priceUnit = submissionData.priceUnit || submissionData.u1 || "Kg"
-          submissionData.priceHistory = [
-            {
-              id: `pr_${Date.now()}`,
-              effectiveDate: submissionData.priceEffectiveDate,
-              price: Number(enteredPrice),
-              unit: submissionData.priceUnit,
-              session: submissionData.priceSession || "Regular",
-              notes: "Initial rate entry",
-              createdAt: new Date().toISOString()
-            }
-          ]
+          const initRec: any = {
+            id: `pr_${Date.now()}`,
+            effectiveDate: submissionData.priceEffectiveDate,
+            price: Number(enteredPrice),
+            unit: submissionData.priceUnit,
+            session: submissionData.priceSession || "Regular",
+            notes: submissionData.packNetQty
+              ? `Initial rate (${submissionData.packNetQty} ${submissionData.packNetUnit} per ${submissionData.priceUnit})`
+              : "Initial rate entry",
+            createdAt: new Date().toISOString()
+          }
+          if (submissionData.packNetQty) {
+            initRec.packNetQty = submissionData.packNetQty
+            initRec.packNetUnit = submissionData.packNetUnit
+          }
+          submissionData.priceHistory = [initRec]
         }
       }
       await onSubmit(submissionData as Omit<Ingredient, "id">)
@@ -490,7 +509,7 @@ export function IngredientsForm({ isOpen, onClose, onSubmit, editingItem, loadin
                     id="basePrice"
                     type="number"
                     step="0.01"
-                    placeholder="e.g. 40.00"
+                    placeholder="e.g. 92.00"
                     value={formData.price ?? (formData as any).rate ?? (formData as any).cost ?? ""}
                     onChange={(e) => {
                       const val = e.target.value ? Number(e.target.value) : undefined
@@ -502,14 +521,71 @@ export function IngredientsForm({ isOpen, onClose, onSubmit, editingItem, loadin
                 </div>
                 <div className="space-y-1">
                   <Label htmlFor="priceUnit" className="text-xs">Price Unit</Label>
-                  <Input
+                  <select
                     id="priceUnit"
-                    placeholder="e.g. Kg, Ltr"
-                    value={formData.priceUnit || formData.u1 || ""}
-                    onChange={(e) => updateFormData("priceUnit", e.target.value)}
-                  />
+                    value={formData.priceUnit || formData.u1 || "Kg"}
+                    onChange={(e) => {
+                      const nextUnit = e.target.value
+                      updateFormData("priceUnit", nextUnit)
+                      if (isPackContainerUnit(nextUnit) && !formData.packNetQty) {
+                        const detected = parsePackSizeFromText(formData.packing) || parsePackSizeFromText(formData.name)
+                        if (detected) {
+                          updateFormData("packNetQty", detected.qty)
+                          updateFormData("packNetUnit", detected.unit)
+                        }
+                      }
+                    }}
+                    className="w-full h-9 px-3 py-1 border border-gray-300 rounded-md text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    {ALL_RATE_UNITS.map((u) => (
+                      <option key={u} value={u}>{u}</option>
+                    ))}
+                  </select>
                 </div>
               </div>
+
+              {(isPackContainerUnit(formData.priceUnit || formData.u1) || Number(formData.packNetQty) > 0) && (
+                <div className="rounded-md border border-emerald-200 bg-emerald-50/70 p-2.5 space-y-2">
+                  <div className="text-[11px] font-semibold text-emerald-900">
+                    Pack Net Weight / Volume (e.g. 230 Gm per Bottle or Packet)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Input
+                      type="number"
+                      step="0.01"
+                      placeholder="Net Qty (e.g. 230)"
+                      value={formData.packNetQty ?? ""}
+                      onChange={(e) => updateFormData("packNetQty", e.target.value ? Number(e.target.value) : undefined)}
+                      className="h-8 text-xs bg-white"
+                    />
+                    <select
+                      value={formData.packNetUnit || "Gm"}
+                      onChange={(e) => updateFormData("packNetUnit", e.target.value as PackNetUnit)}
+                      className="w-full h-8 px-2 border border-gray-300 rounded-md text-xs bg-white"
+                    >
+                      <option value="Gm">Gm</option>
+                      <option value="Kg">Kg</option>
+                      <option value="Ml">Ml</option>
+                      <option value="Ltr">Ltr</option>
+                      <option value="Pcs">Pcs</option>
+                    </select>
+                  </div>
+                  {(() => {
+                    const norm = normalizePackRateToStandard(
+                      Number(formData.price ?? (formData as any).rate ?? 0),
+                      formData.priceUnit || formData.u1,
+                      Number(formData.packNetQty),
+                      formData.packNetUnit || "Gm"
+                    )
+                    if (!norm) return null
+                    return (
+                      <p className="text-[11px] text-emerald-800 font-medium">
+                        Auto Dispatch Rate: <strong>₹{norm.perKgOrLtrPrice.toFixed(2)} / {norm.standardUnit}</strong> (₹{norm.perBasePrice.toFixed(4)} / {norm.baseUnit})
+                      </p>
+                    )
+                  })()}
+                </div>
+              )}
             </div>
           </div>
 

@@ -11,6 +11,7 @@ import {
 } from "@/lib/firestore"
 import { toast } from "@/hooks/use-toast"
 import { usersService, type User } from "@/lib/firestore/usersService"
+import { REGION_PRESETS } from "@/lib/i18n/locale-config"
 
 // Icons
 import { 
@@ -74,6 +75,10 @@ const initialCompanyState = {
   email: "",
   contactPerson: "",
   status: "active",
+  regionPreset: "IN",
+  timeZone: "Asia/Kolkata",
+  currency: "INR",
+  taxRegime: "GST",
 }
 
 const initialBuildingState = {
@@ -219,6 +224,10 @@ export default function CompaniesPage() {
       email: company.email || "",
       contactPerson: company.contactPerson || "",
       status: company.status || "active",
+      regionPreset: (company as any).regionPreset || "IN",
+      timeZone: (company as any).timeZone || "Asia/Kolkata",
+      currency: (company as any).currency || "INR",
+      taxRegime: (company as any).taxRegime || "GST",
     })
     setIsCompanyModalOpen(true)
   }
@@ -489,6 +498,30 @@ export default function CompaniesPage() {
                 <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Email</Label><Input value={companyFormData.email} onChange={e => setCompanyFormData({...companyFormData, email: e.target.value})} className="col-span-3" /></div>
                 <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Contact</Label><Input value={companyFormData.contactPerson} onChange={e => setCompanyFormData({...companyFormData, contactPerson: e.target.value})} className="col-span-3" /></div>
                 <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Address</Label><Textarea value={companyFormData.address} onChange={e => setCompanyFormData({...companyFormData, address: e.target.value})} className="col-span-3" /></div>
+                <div className="grid grid-cols-4 items-center gap-4">
+                  <Label className="text-right">Region / Currency</Label>
+                  <select
+                    value={companyFormData.regionPreset}
+                    onChange={(e) => {
+                      const preset = REGION_PRESETS[e.target.value] || REGION_PRESETS.IN
+                      setCompanyFormData({
+                        ...companyFormData,
+                        regionPreset: preset.countryCode,
+                        timeZone: preset.timeZone,
+                        currency: preset.currency,
+                        taxRegime: preset.taxRegime,
+                      })
+                    }}
+                    className="col-span-3 h-9 rounded-md border border-input bg-background px-3 text-sm"
+                  >
+                    <option value="IN">India (INR · IST · GST)</option>
+                    <option value="AE">UAE (AED · Dubai · VAT)</option>
+                    <option value="SA">Saudi Arabia (SAR · Riyadh · VAT)</option>
+                    <option value="GB">United Kingdom (GBP · London · VAT)</option>
+                    <option value="US">United States (USD · New York · Sales Tax)</option>
+                    <option value="EU">Europe (EUR · Berlin · VAT)</option>
+                  </select>
+                </div>
             </div>
             <DialogFooter>
                 <Button variant="outline" onClick={() => setIsCompanyModalOpen(false)}>Cancel</Button>
@@ -508,7 +541,7 @@ export default function CompaniesPage() {
                 <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Code *</Label><Input value={buildingFormData.code} onChange={e => setBuildingFormData({...buildingFormData, code: e.target.value})} className="col-span-3" /></div>
                 <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Address</Label><Textarea value={buildingFormData.address} onChange={e => setBuildingFormData({...buildingFormData, address: e.target.value})} className="col-span-3" /></div>
                 <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Floor</Label><Input value={buildingFormData.floor} onChange={e => setBuildingFormData({...buildingFormData, floor: e.target.value})} className="col-span-3" /></div>
-                <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Capacity</Label><Input type="number" value={buildingFormData.capacity} onChange={e => setBuildingFormData({...buildingFormData, capacity: e.target.value})} className="col-span-3" /></div>
+                <div className="grid grid-cols-4 items-center gap-4"><Label className="text-right">Capacity</Label><Input type="number" value={buildingFormData.capacity} onChange={e => setBuildingFormData({...buildingFormData, capacity: Number(e.target.value) || 0})} className="col-span-3" /></div>
             </div>
             <DialogFooter>
                 <Button variant="outline" onClick={() => setIsBuildingModalOpen(false)}>Cancel</Button>

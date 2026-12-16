@@ -43,18 +43,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { toast } from "@/hooks/use-toast"
 import * as XLSX from 'xlsx'
 import { saveAs } from 'file-saver'
-import { 
-  collection, 
-  addDoc, 
-  updateDoc, 
-  deleteDoc, 
-  doc, 
-  getDocs, 
-  query, 
-  serverTimestamp,
-  writeBatch
-} from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3BatchCommit, phase3DeleteDoc, phase3GetDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { vendorsService, type Vendor } from "@/lib/firestore"
 
 // ─── Types ───────────────────────────────────────────────────────
@@ -92,90 +81,60 @@ const TAG_KEYS = [
 
 type TagKey = typeof TAG_KEYS[number]["key"]
 
-// ─── Firestore Service ──────────────────────────────────────────
+// ─── Cloud SQL + Fallback Service ───────────────────────────────
 const menuItemsService = {
   async getAll(): Promise<MenuItem[]> {
-    const q = query(collection(db, "menuItems"))
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as MenuItem))
+    return phase3GetDocs<MenuItem>("menuItems")
   },
   
   async add(data: Omit<MenuItem, "id">) {
-    const docRef = await addDoc(collection(db, "menuItems"), {
-      ...data,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp()
-    })
-    return { id: docRef.id }
+    const id = await phase3AddDoc("menuItems", data)
+    return { id }
   },
 
   async bulkAssignVendors(itemIds: string[], vendorIds: string[]) {
-    const batch = writeBatch(db)
-    itemIds.forEach((id) => {
-      const docRef = doc(db, "menuItems", id)
-      batch.update(docRef, {
-        vendorIds: vendorIds,
-        updatedAt: serverTimestamp()
-      })
-    })
-    await batch.commit()
+    await phase3BatchCommit(
+      itemIds.map((id) => ({
+        op: "update" as const,
+        collection: "menuItems",
+        id,
+        data: { vendorIds },
+      }))
+    )
   },
   
   async bulkAdd(items: Omit<MenuItem, "id">[]) {
-    const chunkSize = 500
-    for (let i = 0; i < items.length; i += chunkSize) {
-      const chunk = items.slice(i, i + chunkSize)
-      const batch = writeBatch(db)
-      const collectionRef = collection(db, "menuItems")
-      
-      chunk.forEach((item) => {
-        const docRef = doc(collectionRef)
-        batch.set(docRef, {
-          ...item,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp()
-        })
-      })
-      await batch.commit()
-    }
+    const ops = items.map((item, idx) => ({
+      op: "set" as const,
+      collection: "menuItems",
+      id: `mi_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+      data: item,
+    }))
+    await phase3BatchCommit(ops)
   },
 
   async bulkDelete(ids: string[]) {
-    const chunkSize = 500
-    for (let i = 0; i < ids.length; i += chunkSize) {
-      const chunk = ids.slice(i, i + chunkSize)
-      const batch = writeBatch(db)
-      
-      chunk.forEach((id) => {
-        const docRef = doc(db, "menuItems", id)
-        batch.delete(docRef)
-      })
-      await batch.commit()
-    }
+    await phase3BatchCommit(
+      ids.map((id) => ({ op: "delete" as const, collection: "menuItems", id }))
+    )
   },
   
   async update(id: string, data: Partial<MenuItem>) {
-    const docRef = doc(db, "menuItems", id)
-    await updateDoc(docRef, {
-      ...data,
-      updatedAt: serverTimestamp()
-    })
+    await phase3UpdateDoc("menuItems", id, data)
   },
   
   async delete(id: string) {
-    const docRef = doc(db, "menuItems", id)
-    await deleteDoc(docRef)
+    await phase3DeleteDoc("menuItems", id)
   },
 
   async updateAiTag(id: string, tagKey: string, value: string) {
-    const docRef = doc(db, "menuItems", id)
-    await updateDoc(docRef, {
-      [`aiTags.${tagKey}`]: value,
-      [`aiTags.updatedAt`]: serverTimestamp(),
-      updatedAt: serverTimestamp()
+    const existing = await phase3GetDoc<any>("menuItems", id)
+    await phase3UpdateDoc("menuItems", id, {
+      aiTags: {
+        ...(existing?.aiTags || {}),
+        [tagKey]: value,
+        updatedAt: new Date().toISOString(),
+      },
     })
   }
 }

@@ -1,14 +1,21 @@
-import { collection, doc, setDoc, updateDoc, query, where, getDocs, Timestamp, orderBy, limit, addDoc } from 'firebase/firestore'
-import { db } from '../firebase'
+import { Timestamp } from 'firebase/firestore'
 import { UAParser } from 'ua-parser-js'
+import {
+  phase4AddDoc,
+  phase4AddLoginSessionLog,
+  phase4AppendLoginSessionArrays,
+  phase4GetDocs,
+  phase4UpdateDoc,
+  toSafeDate,
+} from '@/lib/legacy-phase4-client'
 
 export interface LoginSession {
   id: string
   userId: string
   userName: string
   roleKey: string
-  loginAt: Timestamp
-  logoutAt: Timestamp | null
+  loginAt: Timestamp | string | any
+  logoutAt: Timestamp | string | null | any
   status: 'active' | 'idle' | 'ended'
   totalActiveMinutes: number
   totalIdleMinutes: number
@@ -17,26 +24,26 @@ export interface LoginSession {
     os: string
     device: string
   }
-  lastHeartbeat: Timestamp
-  
+  lastHeartbeat: Timestamp | string | any
+
   // Anti-fraud / Activity metrics
   activityScore: number // 0-100
   mouseMovements: number
   keystrokes: number
   tabFocusChanges: number
-  idlePeriods: { start: Timestamp; end: Timestamp | null }[]
-  selfies: { url: string; timestamp: Timestamp; verified: boolean }[]
+  idlePeriods: { start: Timestamp | string | any; end: Timestamp | string | null | any }[]
+  selfies: { url: string; timestamp: Timestamp | string | any; verified: boolean }[]
   permissionStatus: {
     notification: 'granted' | 'denied' | 'default' | 'unsupported'
     camera: 'granted' | 'denied' | 'prompt' | 'unsupported'
     microphone: 'granted' | 'denied' | 'prompt' | 'unsupported'
     location: 'granted' | 'denied' | 'prompt' | 'unsupported'
   }
-  permissionDenials: { permission: string; deniedAt: Timestamp }[]
+  permissionDenials: { permission: string; deniedAt: Timestamp | string | any }[]
   activeOsApp?: { title: string; ownerName: string } | null
 
   // Breaks
-  activeBreak?: { name: string; startedAt: Timestamp; durationMinutes: number } | null
+  activeBreak?: { name: string; startedAt: Timestamp | string | any; durationMinutes: number } | null
   completedBreaks?: { name: string; durationMinutes: number; actualMinutes: number }[]
 }
 
@@ -47,57 +54,48 @@ export const loginSessionService = {
    * Start a new login session
    */
   async startSession(userId: string, userName: string, roleKey: string): Promise<string> {
-    // 1. Check if a session already exists for today
     const startOfDay = new Date()
     startOfDay.setHours(0, 0, 0, 0)
 
-    const existingQuery = query(
-      collection(db, COLLECTION_NAME),
-      where('userId', '==', userId),
-      orderBy('loginAt', 'desc'),
-      limit(5)
-    )
-    
     try {
-      const existingSnap = await getDocs(existingQuery)
-      const activeSessions = existingSnap.docs.filter(doc => {
-        const data = doc.data();
-        if (data.status === 'ended') return false;
-        
-        // Check if it's from today
-        const loginDate = data.loginAt?.toDate() || new Date(0);
-        return loginDate >= startOfDay;
+      const recentSessions = await phase4GetDocs<LoginSession>(
+        COLLECTION_NAME,
+        [{ field: 'userId', operator: '==', value: userId }],
+        { field: 'loginAt', dir: 'desc' },
+        { limit: 15 }
+      )
+      const activeSessions = recentSessions.filter((data) => {
+        if (data.status === 'ended') return false
+        const loginDate = toSafeDate(data.loginAt) || new Date(0)
+        return loginDate >= startOfDay
       })
-      
       if (activeSessions.length > 0) {
-        // Resume the most recent active session for today
         return activeSessions[0].id
       }
     } catch (err) {
-      console.warn("Failed to query existing sessions, might need index or network issue:", err);
-      // Fallback: we'll just create a new one if it fails
+      console.warn("Failed to query existing sessions:", err)
     }
 
-    // 2. No active session today, create a new one
-    const parser = new UAParser(window.navigator.userAgent)
+    const parser = new UAParser(typeof window !== 'undefined' ? window.navigator.userAgent : '')
     const browserInfo = {
       browser: `${parser.getBrowser().name || 'Unknown'} ${parser.getBrowser().version || ''}`.trim(),
       os: `${parser.getOS().name || 'Unknown'} ${parser.getOS().version || ''}`.trim(),
-      device: `${parser.getDevice().vendor || ''} ${parser.getDevice().model || 'Desktop'}`.trim()
+      device: `${parser.getDevice().vendor || ''} ${parser.getDevice().model || 'Desktop'}`.trim(),
     }
 
+    const nowIso = new Date().toISOString()
     const newSession: Omit<LoginSession, 'id'> = {
       userId,
       userName,
       roleKey,
-      loginAt: Timestamp.now(),
+      loginAt: nowIso,
       logoutAt: null,
       status: 'active',
       totalActiveMinutes: 0,
       totalIdleMinutes: 0,
       browserInfo,
-      lastHeartbeat: Timestamp.now(),
-      activityScore: 100, // Starts at perfect
+      lastHeartbeat: nowIso,
+      activityScore: 100,
       mouseMovements: 0,
       keystrokes: 0,
       tabFocusChanges: 0,
@@ -107,16 +105,15 @@ export const loginSessionService = {
         notification: 'default',
         camera: 'prompt',
         microphone: 'prompt',
-        location: 'prompt'
+        location: 'prompt',
       },
       permissionDenials: [],
       activeOsApp: null,
       activeBreak: null,
-      completedBreaks: []
+      completedBreaks: [],
     }
 
-    const docRef = await addDoc(collection(db, COLLECTION_NAME), newSession)
-    return docRef.id
+    return phase4AddDoc(COLLECTION_NAME, newSession as Record<string, any>)
   },
 
   /**
@@ -124,16 +121,12 @@ export const loginSessionService = {
    */
   async endSession(sessionId: string, finalMetrics?: Partial<LoginSession>) {
     if (!sessionId) return
-    const docRef = doc(db, COLLECTION_NAME, sessionId)
-    
-    // Calculate final times on the server side ideally, but for now we'll do it client side
-    // Actually the heartbeat will maintain the totals, we just mark it ended
-    
-    await updateDoc(docRef, {
+    const nowIso = new Date().toISOString()
+    await phase4UpdateDoc(COLLECTION_NAME, sessionId, {
       ...finalMetrics,
       status: 'ended',
-      logoutAt: Timestamp.now(),
-      lastHeartbeat: Timestamp.now()
+      logoutAt: nowIso,
+      lastHeartbeat: nowIso,
     })
   },
 
@@ -148,13 +141,11 @@ export const loginSessionService = {
     totalActiveMinutes: number
     totalIdleMinutes: number
     activityScore: number
-    idlePeriods: { start: Timestamp; end: Timestamp | null }[]
+    idlePeriods: { start: any; end: any | null }[]
     activeOsApp?: { title: string; ownerName: string } | null
   }) {
     if (!sessionId) return
-    const docRef = doc(db, COLLECTION_NAME, sessionId)
-    
-    const updateData: any = {
+    const updateData: Record<string, any> = {
       status: metrics.status,
       mouseMovements: metrics.mouseMovements,
       keystrokes: metrics.keystrokes,
@@ -163,14 +154,12 @@ export const loginSessionService = {
       totalIdleMinutes: metrics.totalIdleMinutes,
       activityScore: metrics.activityScore,
       idlePeriods: metrics.idlePeriods,
-      lastHeartbeat: Timestamp.now()
+      lastHeartbeat: new Date().toISOString(),
     }
-    
     if (metrics.activeOsApp !== undefined) {
       updateData.activeOsApp = metrics.activeOsApp
     }
-    
-    await updateDoc(docRef, updateData)
+    await phase4UpdateDoc(COLLECTION_NAME, sessionId, updateData)
   },
 
   /**
@@ -178,19 +167,14 @@ export const loginSessionService = {
    */
   async submitSelfie(sessionId: string, photoUrl: string) {
     if (!sessionId) return
-    const docRef = doc(db, COLLECTION_NAME, sessionId)
-    
-    // We need to get current selfies and append, or we can use arrayUnion if we weren't tracking full objects,
-    // but since we need timestamp, let's fetch and update.
-    // Actually, Firestore arrayUnion supports objects!
-    import('firebase/firestore').then(({ arrayUnion }) => {
-      updateDoc(docRef, {
-        selfies: arrayUnion({
+    await phase4AppendLoginSessionArrays(sessionId, {
+      selfies: [
+        {
           url: photoUrl,
-          timestamp: Timestamp.now(),
-          verified: true
-        })
-      })
+          timestamp: new Date().toISOString(),
+          verified: true,
+        },
+      ],
     })
   },
 
@@ -199,109 +183,103 @@ export const loginSessionService = {
    */
   async startBreak(sessionId: string, breakName: string, durationMinutes: number) {
     if (!sessionId) return
-    const docRef = doc(db, COLLECTION_NAME, sessionId)
-    
-    await updateDoc(docRef, {
+    await phase4UpdateDoc(COLLECTION_NAME, sessionId, {
       activeBreak: {
         name: breakName,
-        startedAt: Timestamp.now(),
-        durationMinutes
-      }
+        startedAt: new Date().toISOString(),
+        durationMinutes,
+      },
     })
   },
 
   /**
    * End the current break
    */
-  async endBreak(sessionId: string, breakData: { name: string; startedAt: Timestamp; durationMinutes: number }) {
+  async endBreak(sessionId: string, breakData: { name: string; startedAt: any; durationMinutes: number }) {
     if (!sessionId) return
-    const docRef = doc(db, COLLECTION_NAME, sessionId)
-    
-    const actualMinutes = Math.round((new Date().getTime() - breakData.startedAt.toDate().getTime()) / 60000)
+    const startedDate = toSafeDate(breakData.startedAt) || new Date()
+    const actualMinutes = Math.round((Date.now() - startedDate.getTime()) / 60000)
 
-    import('firebase/firestore').then(({ arrayUnion }) => {
-      updateDoc(docRef, {
-        activeBreak: null,
-        completedBreaks: arrayUnion({
+    await phase4AppendLoginSessionArrays(sessionId, {
+      currentBreak: null,
+      completedBreaks: [
+        {
           name: breakData.name,
           durationMinutes: breakData.durationMinutes,
-          actualMinutes
-        })
-      })
+          actualMinutes,
+        },
+      ],
     })
+    // Also clear activeBreak for backwards compatibility with legacy docs
+    await phase4UpdateDoc(COLLECTION_NAME, sessionId, { activeBreak: null })
   },
 
   /**
    * Get active sessions today
    */
   async getActiveSessionsToday(): Promise<LoginSession[]> {
-    // Start of today
     const startOfDay = new Date()
     startOfDay.setHours(0, 0, 0, 0)
-    
-    const q = query(
-      collection(db, COLLECTION_NAME),
-      where('loginAt', '>=', Timestamp.fromDate(startOfDay)),
-      orderBy('loginAt', 'desc'),
-      limit(100)
+
+    const sessions = await phase4GetDocs<LoginSession>(
+      COLLECTION_NAME,
+      [{ field: 'loginAt', operator: '>=', value: startOfDay.toISOString() }],
+      { field: 'loginAt', dir: 'desc' },
+      { limit: 150 }
     )
-    
-    const snap = await getDocs(q)
-    return snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as LoginSession))
+    return sessions.filter((s) => {
+      const d = toSafeDate(s.loginAt)
+      return d ? d >= startOfDay : false
+    })
   },
-  
+
   /**
    * Get sessions by user
    */
   async getSessionsByUser(userId: string, limitCount = 30): Promise<LoginSession[]> {
-    const q = query(
-      collection(db, COLLECTION_NAME),
-      where('userId', '==', userId),
-      orderBy('loginAt', 'desc'),
-      limit(limitCount)
+    const items = await phase4GetDocs<LoginSession>(
+      COLLECTION_NAME,
+      [{ field: 'userId', operator: '==', value: userId }],
+      { field: 'loginAt', dir: 'desc' }
     )
-    
-    const snap = await getDocs(q)
-    return snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as LoginSession))
+    return items.slice(0, limitCount)
   },
 
   /**
    * Update browser permission status for a session
    */
-  async updatePermissionStatus(sessionId: string, permissionStatus: LoginSession['permissionStatus'], denials: { permission: string; deniedAt: Timestamp }[]) {
+  async updatePermissionStatus(
+    sessionId: string,
+    permissionStatus: LoginSession['permissionStatus'],
+    denials: { permission: string; deniedAt: any }[]
+  ) {
     if (!sessionId) return
-    const docRef = doc(db, COLLECTION_NAME, sessionId)
-    await updateDoc(docRef, {
+    await phase4UpdateDoc(COLLECTION_NAME, sessionId, {
       permissionStatus,
-      ...(denials.length > 0 ? { permissionDenials: denials } : {})
+      ...(denials.length > 0 ? { permissionDenials: denials } : {}),
     })
   },
 
   /**
    * Record deep OS activity (Electron desktop agent)
    */
-  async recordDeepActivity(sessionId: string, data: { keystrokes: number, mouseClicks: number, timestamp: string, appInfo?: any }) {
-    if (!sessionId) return;
-    const docRef = doc(db, COLLECTION_NAME, sessionId);
-    
-    // Save granular log to a subcollection
-    await addDoc(collection(docRef, 'activity_logs'), {
+  async recordDeepActivity(sessionId: string, data: { keystrokes: number; mouseClicks: number; timestamp: string; appInfo?: any }) {
+    if (!sessionId) return
+    await phase4AddLoginSessionLog(sessionId, 'activity_logs', {
       ...data,
-      serverTime: Timestamp.now()
-    });
+      serverTime: new Date().toISOString(),
+    })
   },
 
   /**
    * Save a compressed screenshot (Electron desktop agent)
    */
   async saveScreenshot(sessionId: string, base64Image: string, timestamp: string) {
-    if (!sessionId) return;
-    const docRef = doc(db, COLLECTION_NAME, sessionId);
-    
-    await addDoc(collection(docRef, 'screenshots'), {
+    if (!sessionId) return
+    await phase4AddLoginSessionLog(sessionId, 'screenshots', {
       image: base64Image,
       timestamp,
-      serverTime: Timestamp.now()
-    });
-  }
+      serverTime: new Date().toISOString(),
+    })
+  },
 }

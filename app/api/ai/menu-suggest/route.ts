@@ -1,15 +1,8 @@
 import OpenAI from "openai"
-import { collection, getDocs, query, where, getDoc, doc } from "firebase/firestore"
+import { getDoc, doc } from "firebase/firestore"
 import { db } from "@/lib/firebase"
-import {
-  mealPlanStructureAssignmentsService,
-  menuItemsService,
-  mealPlansService,
-  servicesService,
-  subMealPlansService,
-  subServicesService,
-  menuPlanningRulesService,
-} from "@/lib/services"
+import { listLegacyCatalog } from "@/src/modules/vendor-erp/legacy-erp-stock.service"
+import { getMergedMenuPlanningRuleSql, listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service"
 
 export const runtime = "nodejs"
 
@@ -526,15 +519,22 @@ async function handleSuggest(startDate: string, endDate: string, scope?: { servi
     )
   }
 
-  // Load structure + menu items
-  const [services, subServices, mealPlans, subMealPlans, menuItems, mealPlanStructureAssignments] = await Promise.all([
-    servicesService.getActive(),
-    subServicesService.getActive(),
-    mealPlansService.getActive(),
-    subMealPlansService.getActive(),
-    menuItemsService.getActive(),
-    mealPlanStructureAssignmentsService.getAll(),
+  // Load structure + menu items from Cloud SQL
+  const [servicesAll, subServicesAll, mealPlansAll, subMealPlansAll, menuItemsAll, mealPlanStructureAssignments, combinedMenusAll] = await Promise.all([
+    listLegacyCatalog("services"),
+    listLegacyCatalog("subServices"),
+    listPhase3Docs("mealPlans"),
+    listPhase3Docs("subMealPlans"),
+    listPhase3Docs("menuItems"),
+    listPhase3Docs("mealPlanStructureAssignments"),
+    listPhase3Docs("combinedMenus"),
   ])
+  const services: any[] = servicesAll.filter((s: any) => s.status === "active").sort((a: any, b: any) => (a.order || 999) - (b.order || 999))
+  const subServices: any[] = subServicesAll.filter((s: any) => s.status === "active").sort((a: any, b: any) => (a.order || 999) - (b.order || 999))
+  const mealPlans: any[] = mealPlansAll.filter((m: any) => m.status === "active").sort((a: any, b: any) => (a.order || 999) - (b.order || 999))
+  const subMealPlans: any[] = subMealPlansAll.filter((m: any) => m.status === "active").sort((a: any, b: any) => (a.order || 999) - (b.order || 999))
+  const menuItems: any[] = menuItemsAll.filter((m: any) => m.status === "active").sort((a: any, b: any) => (a.order || 999) - (b.order || 999))
+
   const servicesById = indexById(services)
   const subServicesById = indexById(subServices)
   const mealPlansById = indexById(mealPlans)
@@ -543,13 +543,9 @@ async function handleSuggest(startDate: string, endDate: string, scope?: { servi
 
   // Fetch last 2 weeks of combined menus (by endDate)
   const historyStart = addDays(startDate, -14)
-  const q = query(
-    collection(db, "combinedMenus"),
-    where("endDate", ">=", historyStart),
-    where("endDate", "<", startDate),
+  const historyMenus = combinedMenusAll.filter(
+    (m: any) => typeof m.endDate === "string" && m.endDate >= historyStart && m.endDate < startDate
   )
-  const snap = await getDocs(q)
-  const historyMenus = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }))
 
   const targetDates = eachDateInclusive(startDate, endDate)
 
@@ -578,8 +574,8 @@ async function handleSuggest(startDate: string, endDate: string, scope?: { servi
     buildAllowedCellsByDate({
       dates,
       assignments: mealPlanStructureAssignments || [],
-      serviceId: scope.serviceId,
-      subServiceId: scope.subServiceId,
+      serviceId: String(scope.serviceId),
+      subServiceId: String(scope.subServiceId),
     })
 
   // Use only "high-quality" menus (>=90% filled in this service/sub-service) as the strongest signal.
@@ -651,7 +647,7 @@ async function handleSuggest(startDate: string, endDate: string, scope?: { servi
   }
 
   const rules = scope.serviceId && scope.subServiceId 
-    ? await menuPlanningRulesService.getMergedRule(scope.serviceId, scope.subServiceId, scope.companyId) 
+    ? await getMergedMenuPlanningRuleSql(scope.serviceId, scope.subServiceId, scope.companyId) 
     : null
 
   let aiTrainingProfileText = ""

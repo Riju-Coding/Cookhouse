@@ -11,8 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Code, Plus, CheckCircle2, Circle, Clock, ArrowRightCircle, MessageSquare, Star, Trash2, Download } from "lucide-react"
 import { useAuth } from "@/hooks/use-auth"
 import { format } from "date-fns"
-import { collection, getDocs, query, where } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { legacyIamFetch } from "@/lib/legacy-iam-client"
 import * as XLSX from "xlsx"
 
 const STATUSES: DevTaskStatus[] = ['To Do', 'In Progress', 'Review', 'Done']
@@ -44,8 +43,8 @@ export default function TaskManager() {
       const data = await taskManagerService.getAllTasks()
       setTasks(data)
 
-      const usersSnap = await getDocs(query(collection(db, "users"), where("status", "==", "active")))
-      const usersData = usersSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+      const usersRes = await legacyIamFetch<{ users: any[] }>("/api/v1/iam/legacy/users")
+      const usersData = (usersRes?.users || []).filter((u: any) => u.status === "active")
       setUsers(usersData)
     } catch (e) {
       console.error(e)

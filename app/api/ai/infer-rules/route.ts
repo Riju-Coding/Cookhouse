@@ -1,14 +1,7 @@
 import { NextResponse } from "next/server"
 import OpenAI from "openai"
-import { collection, getDocs, query, limit, orderBy } from "firebase/firestore"
-import { db } from "@/lib/firebase"
-import {
-  servicesService,
-  subServicesService,
-  mealPlansService,
-  subMealPlansService,
-  menuItemsService,
-} from "@/lib/services"
+import { listLegacyCatalog } from "@/src/modules/vendor-erp/legacy-erp-stock.service"
+import { listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service"
 
 export const runtime = "nodejs"
 
@@ -38,36 +31,33 @@ export async function POST(req: Request) {
 
     const openai = new OpenAI({ apiKey, baseURL })
 
-    // 1. Fetch metadata to resolve IDs to names
+    // 1. Fetch metadata to resolve IDs to names from Cloud SQL
     const [svcs, ssvcs, mps, smps, menuItems] = await Promise.all([
-      servicesService.getAll(),
-      subServicesService.getAll(),
-      mealPlansService.getAll(),
-      subMealPlansService.getAll(),
-      menuItemsService.getAll(),
+      listLegacyCatalog("services"),
+      listLegacyCatalog("subServices"),
+      listPhase3Docs("mealPlans"),
+      listPhase3Docs("subMealPlans"),
+      listPhase3Docs("menuItems"),
     ])
 
-    const svcName = svcs.find(s => s.id === serviceId)?.name || serviceId
-    const subSvcName = ssvcs.find(s => s.id === subServiceId)?.name || subServiceId
+    const svcName = svcs.find((s: any) => s.id === serviceId)?.name || serviceId
+    const subSvcName = ssvcs.find((s: any) => s.id === subServiceId)?.name || subServiceId
 
-    const menuItemsMap = new Map(menuItems.map(item => [item.id, item]))
+    const menuItemsMap = new Map(menuItems.map((item: any) => [item.id, item]))
 
-    // 2. Fetch past combined menus to analyze
-    // We fetch a few recent menus to look at historical data
-    const combinedMenusRef = collection(db, "combinedMenus")
-    const q = query(combinedMenusRef, orderBy("createdAt", "desc"), limit(5))
-    const menuSnaps = await getDocs(q)
-    
-    if (menuSnaps.empty) {
+    // 2. Fetch past combined menus from Cloud SQL to analyze
+    const allCombined = await listPhase3Docs("combinedMenus")
+    const recentCombined = allCombined.slice(0, 5)
+
+    if (recentCombined.length === 0) {
       return NextResponse.json({ error: "No historical menus found to analyze." }, { status: 400 })
     }
 
     // 3. Extract the relevant daily data for this specific service and sub-service
     const historicalData: any = {}
-    
+
     // Process each combined menu document
-    menuSnaps.docs.forEach(doc => {
-      const data = doc.data()
+    recentCombined.forEach((data: any) => {
       // data.menuData is a nested map: date -> serviceId -> subServiceId -> mealPlanId -> subMealPlanId -> { menuItemIds }
       if (!data.menuData) return
 

@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { FileText, MapPin, Clock, CheckCircle, Bell, Image as ImageIcon } from "lucide-react"
 import Image from "next/image"
+import { toSafeDate } from "@/lib/legacy-phase4-client"
 
 export default function KAMNotebookPage() {
   const [logs, setLogs] = useState<VisitLog[]>([])
@@ -73,8 +74,8 @@ export default function KAMNotebookPage() {
                       <CardDescription>Visited by {log.kamName}</CardDescription>
                     </div>
                     <div className="text-right text-xs text-gray-500">
-                      <div>{log.timestamp.toDate().toLocaleDateString()}</div>
-                      <div>{log.timestamp.toDate().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</div>
+                      <div>{toSafeDate(log.timestamp)?.toLocaleDateString() || "—"}</div>
+                      <div>{toSafeDate(log.timestamp)?.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) || "—"}</div>
                     </div>
                   </div>
                 </CardHeader>

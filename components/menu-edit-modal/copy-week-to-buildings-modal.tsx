@@ -35,8 +35,7 @@ import {
   ChevronRight,
   ShieldAlert
 } from "lucide-react"
-import { collection, query, where, getDocs, doc, updateDoc, addDoc, serverTimestamp } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { toast } from "@/hooks/use-toast"
 import type { MenuData } from "./types"
 
@@ -299,30 +298,24 @@ export function CopyWeekToBuildingsModal({
         setCopyProgress(`Copying to ${targetBld.name} (${bIndex + 1}/${targetBuildings.length})...`)
 
         // Query existing companyMenus for this company and target building
-        const q = query(
-          collection(db, "companyMenus"),
-          where("companyId", "==", targetCompanyId),
-          where("buildingId", "==", targetBld.id)
-        )
-        const snap = await getDocs(q)
+        const docs = await phase3GetDocs<any>("companyMenus", [
+          { field: "companyId", operator: "==", value: targetCompanyId },
+          { field: "buildingId", operator: "==", value: targetBld.id },
+        ])
 
         // Find document matching date range
-        let targetMenuDoc = snap.docs.find(d => {
-          const dData = d.data()
-          return dData.startDate === menu?.startDate && dData.endDate === menu?.endDate
-        })
+        let targetMenuDoc = docs.find(dData => dData.startDate === menu?.startDate && dData.endDate === menu?.endDate)
 
         // Fallback: doc that encompasses target dates
         if (!targetMenuDoc) {
-          targetMenuDoc = snap.docs.find(d => {
-            const dData = d.data()
-            return datePairs.some(p => p.tgtDate >= dData.startDate && p.tgtDate <= dData.endDate)
-          })
+          targetMenuDoc = docs.find(dData =>
+            datePairs.some(p => p.tgtDate >= dData.startDate && p.tgtDate <= dData.endDate)
+          )
         }
 
         if (targetMenuDoc) {
           // Update existing doc
-          const existingData = targetMenuDoc.data()
+          const existingData = targetMenuDoc
           const updatedMenuData = JSON.parse(JSON.stringify(existingData.menuData || {}))
 
           datePairs.forEach(({ srcDate, tgtDate }) => {
@@ -336,14 +329,13 @@ export function CopyWeekToBuildingsModal({
             }
           })
 
-          await updateDoc(doc(db, "companyMenus", targetMenuDoc.id), {
+          await phase3UpdateDoc("companyMenus", targetMenuDoc.id, {
             menuData: updatedMenuData,
-            updatedAt: serverTimestamp(),
           })
 
           // Updation record log
           try {
-            await addDoc(collection(db, "updations"), {
+            await phase3AddDoc("updations", {
               menuId: targetMenuDoc.id,
               menuType: "company",
               menuName: `${targetCompanyName} - ${targetBld.name}`,
@@ -351,7 +343,6 @@ export function CopyWeekToBuildingsModal({
               totalChanges: totalSelectedDishes,
               menuStartDate: existingData.startDate || menu?.startDate,
               menuEndDate: existingData.endDate || menu?.endDate,
-              createdAt: serverTimestamp(),
               createdBy: userName || "User",
               companyId: targetCompanyId,
               companyName: targetCompanyName,
@@ -373,7 +364,7 @@ export function CopyWeekToBuildingsModal({
             }
           })
 
-          const newDocRef = await addDoc(collection(db, "companyMenus"), {
+          const newDocId = await phase3AddDoc("companyMenus", {
             companyId: targetCompanyId,
             companyName: targetCompanyName,
             buildingId: targetBld.id,
@@ -383,20 +374,17 @@ export function CopyWeekToBuildingsModal({
             status: menu?.status || "active",
             combinedMenuId: menu?.combinedMenuId || "",
             menuData: newMenuData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
           })
 
           try {
-            await addDoc(collection(db, "updations"), {
-              menuId: newDocRef.id,
+            await phase3AddDoc("updations", {
+              menuId: newDocId,
               menuType: "company",
               menuName: `${targetCompanyName} - ${targetBld.name}`,
               updationNumber: 1,
               totalChanges: totalSelectedDishes,
               menuStartDate: menu?.startDate || dateRange[0]?.date || "",
               menuEndDate: menu?.endDate || dateRange[dateRange.length - 1]?.date || "",
-              createdAt: serverTimestamp(),
               createdBy: userName || "User",
               companyId: targetCompanyId,
               companyName: targetCompanyName,

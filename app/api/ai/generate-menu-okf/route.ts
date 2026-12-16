@@ -1,7 +1,9 @@
-import { NextResponse } from "next/server"
+import { NextRequest, NextResponse } from "next/server"
 import OpenAI from "openai"
-import { doc, getDoc, collection, getDocs, addDoc, serverTimestamp } from "firebase/firestore"
+import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { resolveLegacyCaller } from "@/src/core/iam/legacy-iam.service"
+import { createPhase3Doc, getPhase3Doc, listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service"
 
 export const runtime = "nodejs"
 export const maxDuration = 300 // Max duration for long AI generation (Vercel/NextJS)
@@ -13,7 +15,7 @@ function getEnv(name: string): string | undefined {
   return t.length ? t : undefined
 }
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
   try {
     const body = await req.json()
     const { serviceId, subServiceId, startDate, endDate, mealPlanId } = body
@@ -68,23 +70,20 @@ export async function POST(req: Request) {
     }
 
     // Fetch Meal Plan Structure to enforce strict limits
-    const mealPlanSnap = await getDoc(doc(db, "mealPlans", mealPlanId))
-    if (!mealPlanSnap.exists()) {
+    const mealPlanData = await getPhase3Doc("mealPlans", mealPlanId)
+    if (!mealPlanData) {
        return NextResponse.json({ error: "Meal Plan not found" }, { status: 400 })
     }
-    const mealPlanData = mealPlanSnap.data()
     const structureString = JSON.stringify(mealPlanData, null, 2)
 
     // Fetch sub meal plans for the selected meal plan to guide the AI
-    const subMealPlansSnap = await getDocs(collection(db, "subMealPlans"))
-    const subMealPlans = subMealPlansSnap.docs
-      .map(d => ({ id: d.id, ...d.data() } as any))
-      .filter(smp => smp.mealPlanId === mealPlanId)
-    const smpString = JSON.stringify(subMealPlans.map(s => ({id: s.id, name: s.name})), null, 2)
+    const subMealPlansAll = await listPhase3Docs("subMealPlans")
+    const subMealPlans = subMealPlansAll.filter((smp: any) => smp.mealPlanId === mealPlanId)
+    const smpString = JSON.stringify(subMealPlans.map((s: any) => ({id: s.id, name: s.name})), null, 2)
 
     // Optional: Fetch actual menu items (ingredients) so AI uses real IDs (limited to 200 for token limits)
-    const itemsSnap = await getDocs(collection(db, "menuItems"))
-    const availableItems = itemsSnap.docs.map(d => ({id: d.id, name: (d.data() as any).name})).slice(0, 200)
+    const itemsAll = await listPhase3Docs("menuItems")
+    const availableItems = itemsAll.map((d: any) => ({id: d.id, name: d.name})).slice(0, 200)
     const itemsString = JSON.stringify(availableItems)
 
     const systemPrompt = `You are an expert autonomous AI Menu Planner.
@@ -192,6 +191,7 @@ Output ONLY valid JSON. No markdown wrappers. Just the JSON array.`
     }
 
     // Create the Combined Menu Document in Firestore
+    const caller = await resolveLegacyCaller(req, { requireCsrfOnCookieWrite: false })
     const combinedMenuPayload = {
       startDate,
       endDate,
@@ -201,13 +201,20 @@ Output ONLY valid JSON. No markdown wrappers. Just the JSON array.`
       status: "Draft",
       generatedBy: "OKF-Agent",
       menuData: finalMenuData,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp()
     }
 
-    const docRef = await addDoc(collection(db, "combinedMenus"), combinedMenuPayload)
+    const created = await createPhase3Doc(caller, "combinedMenus", combinedMenuPayload)
+    try {
+      await setDoc(doc(db, "combinedMenus", created.id), {
+        ...combinedMenuPayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    } catch {
+      // Best-effort Firestore mirror
+    }
 
-    return NextResponse.json({ success: true, menuId: docRef.id })
+    return NextResponse.json({ success: true, menuId: created.id })
 
   } catch (error: any) {
     console.error("Error generating menu:", error)

@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from "react"
 import { db } from "@/lib/firebase"
 import { collection, getDocs } from "firebase/firestore"
 import { usersService, type User } from "@/lib/firestore/usersService"
+import { rolesService } from "@/lib/firestore/rolesService"
 import { cafeteriasService } from "@/lib/firestore/cafeteriasService"
 import { globalShiftsService, type GlobalShift } from "@/lib/firestore/globalShiftsService"
 import { complianceTemplatesService, type ComplianceTemplate } from "@/lib/firestore/complianceTemplatesService"
@@ -121,9 +122,9 @@ export default function UserManagementPage() {
   const fetchInitialData = async () => {
     try {
       setLoading(true)
-      const [usersRes, rolesSnap, vendorsSnap, companiesSnap, buildingsSnap, cafeteriasSnap, globalShiftsRes, templatesRes, qrLinksRes] = await Promise.all([
+      const [usersRes, rolesRes, vendorsSnap, companiesSnap, buildingsSnap, cafeteriasSnap, globalShiftsRes, templatesRes, qrLinksRes] = await Promise.all([
         usersService.getAll(),
-        getDocs(collection(db, 'roles')),
+        rolesService.getAll(),
         getDocs(collection(db, 'vendors')),
         getDocs(collection(db, 'companies')),
         getDocs(collection(db, 'buildings')),
@@ -158,7 +159,7 @@ export default function UserManagementPage() {
       }
 
       setData(allUsers)
-      setRoles(rolesSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setRoles(rolesRes)
       setVendors(allVendors)
       setCompanies(allCompanies)
       setBuildings(buildingsSnap.docs.map(d => ({ id: d.id, ...d.data() })))

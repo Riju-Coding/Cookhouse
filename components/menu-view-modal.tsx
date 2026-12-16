@@ -2,8 +2,7 @@
 
 import { useState, useEffect, useMemo, useCallback } from "react"
 import { Button } from "@/components/ui/button"
-import { doc, getDoc, getDocs, collection, query, where } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3GetDoc, phase3GetDocs } from "@/lib/legacy-phase3-client"
 import type { Service, MealPlan, SubMealPlan, MenuItem } from "@/lib/types"
 import { servicesService, mealPlansService, subMealPlansService, menuItemsService } from "@/lib/services"
 import { toast } from "@/hooks/use-toast"
@@ -82,29 +81,28 @@ export function MenuViewModal({ isOpen, onClose, menuId, menuType, preloadedMenu
     const menuIdsToTrack = [menuId];
     if (currentMenu.combinedMenuId) menuIdsToTrack.push(currentMenu.combinedMenuId);
     
-    const q = query(collection(db, "updations"), where("menuId", "in", menuIdsToTrack));
-    const snapshot = await getDocs(q);
+    const updationDocs = await phase3GetDocs<any>("updations", [
+      { field: "menuId", operator: "in", value: menuIdsToTrack },
+    ]);
 
     let companyContext: any[] = [];
     if (menuType === "combined") {
       const { structureAssignmentsService, mealPlanStructureAssignmentsService } = await import("@/lib/services");
       const [cMenus, sAssigns, mAssigns] = await Promise.all([
-        getDocs(query(collection(db, "companyMenus"), where("status", "==", "active"))),
+        phase3GetDocs<any>("companyMenus", [{ field: "status", operator: "==", value: "active" }]),
         structureAssignmentsService.getAll(),
         mealPlanStructureAssignmentsService.getAll()
       ]);
-      companyContext = cMenus.docs.map(doc => {
-        const docData = doc.data();
+      companyContext = cMenus.map(docData => {
         return {
-          ...docData, id: doc.id,
+          ...docData,
           sAssign: sAssigns.find((s: any) => s.companyId === docData.companyId && s.buildingId === docData.buildingId && s.status === "active"),
           mAssign: mAssigns.find((m: any) => m.companyId === docData.companyId && m.buildingId === docData.buildingId && m.status === "active"),
         };
       }).filter(c => c.sAssign && c.mAssign);
     }
 
-    const dataPromises = snapshot.docs.map(async (d) => {
-      const updateData = d.data();
+    const dataPromises = updationDocs.map(async (updateData) => {
       const createdAt = updateData.createdAt?.toDate?.() || new Date(updateData.createdAt);
       let affected: { companyName: string; buildingName: string }[] = [];
 
@@ -127,7 +125,7 @@ export function MenuViewModal({ isOpen, onClose, menuId, menuType, preloadedMenu
         affected = Array.from(affectedSet).map(s => ({ companyName: s.split('|')[0], buildingName: s.split('|')[1] }));
       }
       
-      return { id: d.id, ...updateData, createdAt, affectedCompanies: affected };
+      return { ...updateData, createdAt, affectedCompanies: affected };
     });
 
     const allData = await Promise.all(dataPromises);
@@ -160,13 +158,13 @@ export function MenuViewModal({ isOpen, onClose, menuId, menuType, preloadedMenu
 
   const loadMenu = async () => {
     try {
-      const [ menuSnap, servicesData, mealPlansData, subMealPlansData, itemsData ] = await Promise.all([
-        getDoc(doc(db, menuType === "combined" ? "combinedMenus" : "companyMenus", menuId)),
+      const [ menuData, servicesData, mealPlansData, subMealPlansData, itemsData ] = await Promise.all([
+        phase3GetDoc<MenuData>(menuType === "combined" ? "combinedMenus" : "companyMenus", menuId),
         servicesService.getAll(), mealPlansService.getAll(), subMealPlansService.getAll(), menuItemsService.getAll()
       ]);
 
-      if (!menuSnap.exists()) return onClose();
-      const data = menuSnap.data() as MenuData;
+      if (!menuData) return onClose();
+      const data = menuData;
       setMenu(data);
       setMenuItems(itemsData); // Set menu items here to guarantee availability
 

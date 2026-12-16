@@ -7,8 +7,7 @@ import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Trash2, Eye, Search, Loader2, Download, Edit } from 'lucide-react'
 import { toast } from "@/hooks/use-toast"
-import { collection, getDocs, deleteDoc, doc, query, where } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3BatchCommit, phase3GetDocs } from "@/lib/legacy-phase3-client"
 import Link from "next/link"
 import { MenuViewModal } from "@/components/menu-view-modal"
 import { MenuEditModal } from "@/components/menu-edit-modal"
@@ -84,16 +83,10 @@ export default function CombinedMenusPage() {
   const loadCombinedMenus = useCallback(async () => {
     try {
       setLoading(true)
-      const snapshot = await getDocs(collection(db, "combinedMenus"))
-      const menusData = snapshot.docs
-        .map(
-          (doc) =>
-            ({
-              id: doc.id,
-              ...doc.data(),
-            }) as CombinedMenu,
-        )
-        .sort((a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime())
+      const list = await phase3GetDocs<CombinedMenu>("combinedMenus")
+      const menusData = list.sort(
+        (a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime(),
+      )
 
       setMenus(menusData)
     } catch (error) {
@@ -113,20 +106,24 @@ export default function CombinedMenusPage() {
       try {
         setDeletingId(menuId)
 
-        const companyMenusSnapshot = await getDocs(
-          query(collection(db, "companyMenus"), where("combinedMenuId", "==", menuId)),
-        )
+        const linkedCompanyMenus = await phase3GetDocs<any>("companyMenus", [
+          { field: "combinedMenuId", operator: "==", value: menuId },
+        ])
 
-        const deletePromises = companyMenusSnapshot.docs.map((doc) => deleteDoc(doc.ref))
-        await Promise.all(deletePromises)
-
-        await deleteDoc(doc(db, "combinedMenus", menuId))
+        await phase3BatchCommit([
+          ...linkedCompanyMenus.map((m) => ({
+            op: "delete" as const,
+            collection: "companyMenus",
+            id: m.id,
+          })),
+          { op: "delete" as const, collection: "combinedMenus", id: menuId },
+        ])
 
         setMenus((prev) => prev.filter((m) => m.id !== menuId))
 
         toast({
           title: "Success",
-          description: `Combined menu and ${companyMenusSnapshot.docs.length} linked company menu(s) deleted successfully`,
+          description: `Combined menu and ${linkedCompanyMenus.length} linked company menu(s) deleted successfully`,
         })
 
         setDeleteConfirmOpen(false)
@@ -147,11 +144,11 @@ export default function CombinedMenusPage() {
 
   const handleDeleteClick = useCallback(async (menuId: string) => {
     try {
-      const companyMenusSnapshot = await getDocs(
-        query(collection(db, "companyMenus"), where("combinedMenuId", "==", menuId)),
-      )
+      const linkedCompanyMenus = await phase3GetDocs<any>("companyMenus", [
+        { field: "combinedMenuId", operator: "==", value: menuId },
+      ])
       setDeleteConfirmMenuId(menuId)
-      setLinkedCompanyMenuCount(companyMenusSnapshot.docs.length)
+      setLinkedCompanyMenuCount(linkedCompanyMenus.length)
       setDeleteConfirmOpen(true)
     } catch (error) {
       console.error("Error fetching linked menus:", error)

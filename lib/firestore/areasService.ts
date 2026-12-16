@@ -1,17 +1,4 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  where,
-  orderBy,
-  getDoc
-} from "firebase/firestore"
+import { phase3AddDoc, phase3DeleteDoc, phase3GetDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 
 export interface Area {
   id: string;
@@ -27,87 +14,40 @@ export interface Area {
   updatedAt?: any;
 }
 
-const areasCollection = collection(db, 'areas')
-
 export const areasService = {
   getAll: async (): Promise<Area[]> => {
-    const q = query(areasCollection, orderBy("name"));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Area));
+    return phase3GetDocs<Area>("areas", undefined, { field: "name", dir: "asc" });
   },
 
   getById: async (id: string): Promise<Area | null> => {
-    const docRef = doc(db, 'areas', id);
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as Area;
-    }
-    return null;
+    return phase3GetDoc<Area>("areas", id);
   },
 
   getByParentId: async (parentAreaId: string): Promise<Area[]> => {
-    const q = query(
-      areasCollection,
-      where("parentAreaId", "==", parentAreaId),
-      orderBy("name")
-    );
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Area));
+    return phase3GetDocs<Area>("areas", [{ field: "parentAreaId", operator: "==", value: parentAreaId }], { field: "name", dir: "asc" });
   },
 
   getByType: async (type: string): Promise<Area[]> => {
-    const q = query(
-      areasCollection,
-      where("type", "==", type),
-      orderBy("name")
-    );
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Area));
+    return phase3GetDocs<Area>("areas", [{ field: "type", operator: "==", value: type }], { field: "name", dir: "asc" });
   },
 
   getByCompanyId: async (companyId: string): Promise<Area[]> => {
-    const q = query(
-      areasCollection,
-      where("companyId", "==", companyId),
-      orderBy("name")
-    );
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Area));
+    return phase3GetDocs<Area>("areas", [{ field: "companyId", operator: "==", value: companyId }], { field: "name", dir: "asc" });
   },
 
   add: async (data: Omit<Area, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
+    const id = await phase3AddDoc("areas", {
       ...data,
       status: data.status || 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    return await addDoc(areasCollection, payload);
+    });
+    return { id } as any;
   },
 
   update: async (id: string, data: Partial<Omit<Area, 'id'>>) => {
-    const docRef = doc(db, 'areas', id);
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    };
-    return await updateDoc(docRef, payload);
+    return phase3UpdateDoc("areas", id, data);
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, 'areas', id);
-    return await deleteDoc(docRef);
+    return phase3DeleteDoc("areas", id);
   },
 }

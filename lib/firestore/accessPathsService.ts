@@ -2,16 +2,16 @@ import { db } from "@/lib/firebase"
 import {
   collection,
   getDocs,
-  addDoc,
   doc,
+  setDoc,
   updateDoc,
   deleteDoc,
   serverTimestamp,
   query,
   where,
-  onSnapshot,
   type Unsubscribe,
 } from "firebase/firestore"
+import { bestEffortMirror, legacyIamFetch } from "@/lib/legacy-iam-client"
 
 export type UserType = "super_admin" | "vendor_staff" | "company_user" | "employee"
 
@@ -19,8 +19,8 @@ export interface AccessPath {
   id: string
   userType: UserType
   roleId?: string
-  entityId?: string       // companyId or vendorId
-  entityName?: string     // For display
+  entityId?: string
+  entityName?: string
   allowedRoutes: string[]
   deniedRoutes: string[]
   label: string
@@ -32,143 +32,127 @@ export interface AccessPath {
 
 const accessPathsCollection = collection(db, "access_paths")
 
+function pollAccessPaths(
+  fetcher: () => Promise<AccessPath[]>,
+  callback: (paths: AccessPath[]) => void
+): Unsubscribe {
+  let cancelled = false
+  const run = async () => {
+    try {
+      const data = await fetcher()
+      if (!cancelled) callback(data)
+    } catch {
+      // Keep previous paths on transient poll error
+    }
+  }
+  void run()
+  const timer = setInterval(() => void run(), 30_000)
+  return () => {
+    cancelled = true
+    clearInterval(timer)
+  }
+}
+
 export const accessPathsService = {
-  /**
-   * Fetches all access path documents.
-   */
   getAll: async (): Promise<AccessPath[]> => {
-    const snapshot = await getDocs(accessPathsCollection)
-    return snapshot.docs.map((doc) => ({
-      id: doc.id,
-      ...doc.data(),
-    })) as AccessPath[]
+    try {
+      const res = await legacyIamFetch<{ accessPaths: AccessPath[] }>("/api/v1/iam/legacy/access-paths")
+      return res.accessPaths
+    } catch {
+      const snapshot = await getDocs(accessPathsCollection)
+      return snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as AccessPath)
+    }
   },
 
-  /**
-   * Get access paths by user type.
-   */
   getByUserType: async (userType: UserType): Promise<AccessPath[]> => {
-    const q = query(accessPathsCollection, where("userType", "==", userType), where("status", "==", "active"))
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map((doc) => ({
-      id: doc.id,
-      ...doc.data(),
-    })) as AccessPath[]
+    try {
+      const res = await legacyIamFetch<{ accessPaths: AccessPath[] }>(
+        `/api/v1/iam/legacy/access-paths?userType=${encodeURIComponent(userType)}&status=active`
+      )
+      return res.accessPaths
+    } catch {
+      const q = query(accessPathsCollection, where("userType", "==", userType), where("status", "==", "active"))
+      const snapshot = await getDocs(q)
+      return snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as AccessPath)
+    }
   },
 
-  /**
-   * Get access paths for a specific entity (company or vendor).
-   */
   getByEntity: async (userType: UserType, entityId: string): Promise<AccessPath[]> => {
-    const q = query(
-      accessPathsCollection,
-      where("userType", "==", userType),
-      where("entityId", "==", entityId),
-      where("status", "==", "active")
-    )
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map((doc) => ({
-      id: doc.id,
-      ...doc.data(),
-    })) as AccessPath[]
+    try {
+      const res = await legacyIamFetch<{ accessPaths: AccessPath[] }>(
+        `/api/v1/iam/legacy/access-paths?userType=${encodeURIComponent(userType)}&entityId=${encodeURIComponent(entityId)}&status=active`
+      )
+      return res.accessPaths
+    } catch {
+      const q = query(
+        accessPathsCollection,
+        where("userType", "==", userType),
+        where("entityId", "==", entityId),
+        where("status", "==", "active")
+      )
+      const snapshot = await getDocs(q)
+      return snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as AccessPath)
+    }
   },
 
-  /**
-   * Real-time subscription for a specific entity's access paths.
-   * Used in auth context for instant access changes.
-   */
   subscribe: (
     userType: UserType,
     entityId: string,
     callback: (paths: AccessPath[]) => void
   ): Unsubscribe => {
-    const q = query(
-      accessPathsCollection,
-      where("userType", "==", userType),
-      where("entityId", "==", entityId),
-      where("status", "==", "active")
-    )
-    return onSnapshot(q, (snapshot) => {
-      const paths = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as AccessPath[]
-      callback(paths)
-    })
+    return pollAccessPaths(() => accessPathsService.getByEntity(userType, entityId), callback)
   },
 
-  /**
-   * Real-time subscription by userType only (for users without entityId, like super_admin).
-   */
   subscribeByUserType: (
     userType: UserType,
     callback: (paths: AccessPath[]) => void
   ): Unsubscribe => {
-    const q = query(
-      accessPathsCollection,
-      where("userType", "==", userType),
-      where("status", "==", "active")
-    )
-    return onSnapshot(q, (snapshot) => {
-      const paths = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as AccessPath[]
-      callback(paths)
-    })
+    return pollAccessPaths(() => accessPathsService.getByUserType(userType), callback)
   },
 
-  /**
-   * Real-time subscription for a specific role.
-   */
   subscribeByRole: (
     roleId: string,
     callback: (paths: AccessPath[]) => void
   ): Unsubscribe => {
-    const q = query(
-      accessPathsCollection,
-      where("roleId", "==", roleId),
-      where("status", "==", "active")
-    )
-    return onSnapshot(q, (snapshot) => {
-      const paths = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as AccessPath[]
-      callback(paths)
-    })
+    return pollAccessPaths(async () => {
+      const all = await accessPathsService.getAll()
+      return all.filter((p) => p.status === "active" && (p as any).roleId === roleId)
+    }, callback)
   },
 
-  /**
-   * Adds a new access path document.
-   */
   add: async (data: Omit<AccessPath, "id" | "createdAt" | "updatedAt">) => {
-    const payload = {
-      ...data,
-      status: data.status || "active",
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }
-    return await addDoc(accessPathsCollection, payload)
+    const payload = { ...data, status: data.status || "active" }
+    const created = await legacyIamFetch<{ accessPath: AccessPath; id: string }>("/api/v1/iam/legacy/access-paths", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })
+    await bestEffortMirror(() =>
+      setDoc(doc(db, "access_paths", created.id), {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    )
+    return { id: created.id }
   },
 
-  /**
-   * Updates an existing access path document.
-   */
   update: async (id: string, data: Partial<Omit<AccessPath, "id">>) => {
-    const docRef = doc(db, "access_paths", id)
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    }
-    return await updateDoc(docRef, payload)
+    await legacyIamFetch(`/api/v1/iam/legacy/access-paths/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    })
+    await bestEffortMirror(() =>
+      updateDoc(doc(db, "access_paths", id), {
+        ...data,
+        updatedAt: serverTimestamp(),
+      })
+    )
   },
 
-  /**
-   * Deletes an access path document.
-   */
   delete: async (id: string) => {
-    const docRef = doc(db, "access_paths", id)
-    return await deleteDoc(docRef)
+    await legacyIamFetch(`/api/v1/iam/legacy/access-paths/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    })
+    await bestEffortMirror(() => deleteDoc(doc(db, "access_paths", id)))
   },
 }

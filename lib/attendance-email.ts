@@ -19,7 +19,7 @@ export const DEFAULT_ATTENDANCE_SMTP_CONFIG: SmtpConfig = {
   port: 465,
   secure: true,
   user: "it-team@cookhouse.in",
-  pass: "zbro qpdc plol gxzd",
+  pass: process.env.ATTENDANCE_SMTP_PASS || "",
   fromName: "Cookhouse IT Team",
   fromEmail: "it-team@cookhouse.in",
   to: "sanjiv@cookhouse.in",

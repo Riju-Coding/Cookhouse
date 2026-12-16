@@ -50,8 +50,7 @@ import {
   companiesService,
   buildingsService,
 } from "@/lib/services"
-import { collection, getDocs, doc, getDoc, updateDoc, addDoc, query, where, writeBatch, serverTimestamp } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3BatchCommit, phase3GetDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { detectMenuChanges, createChangeSummary } from "@/lib/change-detector"
 import { ChoiceSelectionModal, BuildingMenuGrid } from "@/components/choice-selection-modal"
 import { UpdationRecordBadge as ImportedUpdationRecordBadge } from "@/components/menu-edit-modal/updation-record-badge"
@@ -129,76 +128,57 @@ interface UpdationRecord {
 
 const menuItemsService = {
   async getAll(): Promise<MenuItem[]> {
-    const snapshot = await getDocs(collection(db, "menuItems"))
-    return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as MenuItem)
+    return phase3GetDocs<MenuItem>("menuItems")
   },
   async getDescriptions(itemId: string): Promise<string[]> {
-    const docSnap = await getDoc(doc(db, "menuItems", itemId))
-    return docSnap.data()?.descriptions || []
+    const item = await phase3GetDoc<any>("menuItems", itemId)
+    return item?.descriptions || []
   },
   async addDescriptions(itemId: string, descriptions: string[]) {
-    await updateDoc(doc(db, "menuItems", itemId), { descriptions })
+    await phase3UpdateDoc("menuItems", itemId, { descriptions })
   },
   async getSelectedDescription(itemId: string): Promise<string> {
-    const docSnap = await getDoc(doc(db, "menuItems", itemId))
-    return docSnap.data()?.selectedDescription || ""
+    const item = await phase3GetDoc<any>("menuItems", itemId)
+    return item?.selectedDescription || ""
   },
   async setSelectedDescription(itemId: string, selectedDescription: string) {
-    await updateDoc(doc(db, "menuItems", itemId), { selectedDescription })
+    await phase3UpdateDoc("menuItems", itemId, { selectedDescription })
   },
 }
 
 const repetitionLogsService = {
   async add(data: any) {
-    const docRef = await addDoc(collection(db, "repetitionLogs"), {
-      ...data,
-      createdAt: serverTimestamp(),
-    })
-    return { id: docRef.id }
+    const id = await phase3AddDoc("repetitionLogs", data)
+    return { id }
   },
   async getByDateRange(startDate: string, endDate: string, companyId: string) {
-    const q = query(
-      collection(db, "repetitionLogs"),
-      where("menuStartDate", "==", startDate),
-      where("menuEndDate", "==", endDate),
-      where("companyId", "==", companyId)
-    )
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }))
+    return phase3GetDocs("repetitionLogs", [
+      { field: "menuStartDate", operator: "==", value: startDate },
+      { field: "menuEndDate", operator: "==", value: endDate },
+      { field: "companyId", operator: "==", value: companyId },
+    ])
   },
   async deleteAll(ids: string[]) {
-    const batch = writeBatch(db)
-    ids.forEach((id) => {
-      const ref = doc(db, "repetitionLogs", id)
-      batch.delete(ref)
-    })
-    await batch.commit()
+    await phase3BatchCommit(
+      ids.map((id) => ({ op: "delete" as const, collection: "repetitionLogs", id }))
+    )
   },
 }
 
 const companyMenusService = {
   async add(data: any) {
-    await addDoc(collection(db, "companyMenus"), {
-      ...data,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
+    await phase3AddDoc("companyMenus", data)
   },
   async update(id: string, data: any) {
-    await updateDoc(doc(db, "companyMenus", id), {
-      ...data,
-      updatedAt: serverTimestamp(),
-    })
+    await phase3UpdateDoc("companyMenus", id, data)
   }
 }
 
 const updationService = {
   async getLatestUpdationNumber(menuId: string): Promise<number> {
-    const q = query(collection(db, "updations"), where("menuId", "==", menuId))
-    const snapshot = await getDocs(q)
+    const docs = await phase3GetDocs<any>("updations", [{ field: "menuId", operator: "==", value: menuId }])
     let max = 0
-    snapshot.forEach((doc) => {
-      const data = doc.data()
+    docs.forEach((data) => {
       if (data.updationNumber && data.updationNumber > max) {
         max = data.updationNumber
       }
@@ -3072,8 +3052,7 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
     const map: Record<string, any> = {}
     currentDates.forEach((cd) => (map[cd] = {}))
     try {
-      const snapshot = await getDocs(collection(db, "companyMenus"))
-      const docs = snapshot.docs.map((s) => ({ id: s.id, ...s.data() }))
+      const docs = await phase3GetDocs<any>("companyMenus")
 
       for (const docData of docs) {
         const menuData = (docData as any).menuData || {}
@@ -3156,18 +3135,17 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
             menuData: {},
           } as MenuData
         } else {
-          // EDIT MODE: Load from Firestore
+          // EDIT MODE: Load from Cloud SQL (with Firestore fallback)
           const collectionName = menuType === "combined" ? "combinedMenus" : "companyMenus"
-          const docRef = doc(db, collectionName, menuId)
-          const docSnap = await getDoc(docRef)
+          const loaded = await phase3GetDoc<MenuData>(collectionName, menuId)
 
           if (signal.aborted || !mountedRef.current) return
 
-          if (!docSnap.exists()) {
+          if (!loaded) {
             throw new Error("Menu not found")
           }
 
-          menuDoc = { id: docSnap.id, ...(docSnap.data() as any) } as MenuData
+          menuDoc = loaded as MenuData
         }
 
         setProgress(30)
@@ -3375,9 +3353,7 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
             const fetched = await Promise.all(
               missingIds.map(async (id) => {
                 try {
-                  const snap = await getDoc(doc(db, "menuItems", id))
-                  if (!snap.exists()) return null
-                  return ({ id: snap.id, ...(snap.data() as any) } as MenuItem)
+                  return await phase3GetDoc<MenuItem>("menuItems", id)
                 } catch {
                   return null
                 }
@@ -3434,13 +3410,13 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
 
         // Load updations FIRST to reconstruct original
         try {
-          const q = query(collection(db, "updations"), where("menuId", "in", [menuId, menuDoc.combinedMenuId || ""].filter(Boolean)))
-          const snapshot = await getDocs(q)
-          const updationsData: any[] = snapshot.docs
-            .map(doc => ({
-              id: doc.id,
-              ...doc.data(),
-              createdAt: doc.data().createdAt?.toDate?.() || new Date(doc.data().createdAt),
+          const updDocs = await phase3GetDocs<any>("updations", [
+            { field: "menuId", operator: "in", value: [menuId, menuDoc.combinedMenuId || ""].filter(Boolean) },
+          ])
+          const updationsData: any[] = updDocs
+            .map(d => ({
+              ...d,
+              createdAt: d.createdAt?.toDate?.() || new Date(d.createdAt),
             }))
             .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
 
@@ -3605,13 +3581,13 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
         // Updations have been loaded for OG reconstruction above
         // Now set them with proper updation numbers for display
         try {
-          const q = query(collection(db, "updations"), where("menuId", "in", [menuId, menuDoc.combinedMenuId || ""].filter(Boolean)))
-          const snapshot = await getDocs(q)
-          const updationsData = snapshot.docs
-            .map(doc => ({
-              id: doc.id,
-              ...doc.data(),
-              createdAt: doc.data().createdAt?.toDate?.() || new Date(doc.data().createdAt),
+          const updDocs = await phase3GetDocs<any>("updations", [
+            { field: "menuId", operator: "in", value: [menuId, menuDoc.combinedMenuId || ""].filter(Boolean) },
+          ])
+          const updationsData = updDocs
+            .map(d => ({
+              ...d,
+              createdAt: d.createdAt?.toDate?.() || new Date(d.createdAt),
             }))
             .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
             .map((upd, idx) => ({
@@ -4101,10 +4077,10 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
 
   const handleCreateItem = useCallback(async (name: string, category: string) => {
     try {
-      const newItemRef = await addDoc(collection(db, "menuItems"), {
-        name, category, status: "active", order: 999, createdAt: new Date(),
+      const newItemId = await phase3AddDoc("menuItems", {
+        name, category, status: "active", order: 999,
       })
-      const newItem: MenuItem = { id: newItemRef.id, name, category, status: "active", order: 999 }
+      const newItem: MenuItem = { id: newItemId, name, category, status: "active", order: 999 }
       setMenuItems((prev) => [...prev, newItem])
       toast({ title: "Success", description: `Menu item "${name}" created successfully` })
       return { id: newItem.id, name: newItem.name }
@@ -4189,9 +4165,9 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
   // --- Company Menu Generation Logic ---
   const generateCompanyMenus = async (combinedMenuId: string, filteredMenuData: any) => {
     try {
-      const q = query(collection(db, 'companyMenus'), where('combinedMenuId', '==', combinedMenuId));
-      const querySnapshot = await getDocs(q);
-      const existingCompanyMenus = querySnapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      const existingCompanyMenus = await phase3GetDocs<any>('companyMenus', [
+        { field: 'combinedMenuId', operator: '==', value: combinedMenuId },
+      ]);
 
       const activeCompanies = companies.filter((c: any) => c.status === "active")
       let count = 0;
@@ -4488,23 +4464,19 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
       const processedChoices = new Set<string>()
       const buildingsMap = new Map(buildings.map((b) => [b.id, b]))
 
-      let q: any
+      let structures: any[] = []
       if (menuType === 'company' && menu?.companyId && menu?.buildingId) {
-        q = query(
-          collection(db, 'mealPlanStructureAssignments'),
-          where('companyId', '==', menu.companyId),
-          where('buildingId', '==', menu.buildingId)
-        )
+        structures = await phase3GetDocs<any>('mealPlanStructureAssignments', [
+          { field: 'companyId', operator: '==', value: menu.companyId },
+          { field: 'buildingId', operator: '==', value: menu.buildingId },
+        ])
       } else if (menuType === 'combined') {
-        q = collection(db, 'mealPlanStructureAssignments')
+        structures = await phase3GetDocs<any>('mealPlanStructureAssignments')
       } else {
         return []
       }
 
-      const structures = await getDocs(q)
-
-      for (const structureDoc of structures.docs) {
-        const structure = structureDoc.data() as any
+      for (const structure of structures) {
         const weekStructure = structure.weekStructure || {}
 
         for (const [day, services] of Object.entries(weekStructure)) {
@@ -4921,14 +4893,12 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
         let newDocRefId = createdDraftId
 
         if (newDocRefId) {
-            await updateDoc(doc(db, "combinedMenus", newDocRefId), {
+            await phase3UpdateDoc("combinedMenus", newDocRefId, {
                 status: isDraft ? "draft" : "active",
                 menuData: sanitizedData,
-                updatedAt: new Date(),
             })
         } else {
-            const newDocRef = await addDoc(collection(db, "combinedMenus"), newMenuDoc)
-            newDocRefId = newDocRef.id
+            newDocRefId = await phase3AddDoc("combinedMenus", newMenuDoc)
             setCreatedDraftId(newDocRefId)
         }
 
@@ -4975,7 +4945,6 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
       // ═══ EDIT MODE: Existing save logic ═══
       if (!menu) return
       const collectionName = menuType === "combined" ? "combinedMenus" : "companyMenus"
-      const docRef = doc(db, collectionName, menuId)
       const statusToSave = isDraft ? "draft" : menu.status
 
       // Read the push-to-other-buildings checkbox state from DOM
@@ -5081,7 +5050,7 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
         updatePayload.savedChoices = choiceSelectionsData;
       }
 
-      await updateDoc(docRef, updatePayload)
+      await phase3UpdateDoc(collectionName, menuId, updatePayload)
 
       // ===== HARD COMMIT LOGIC =====
       // If NOT a draft (isDraft === false), commit changes and update baseline
@@ -5144,22 +5113,18 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
           let otherBuildingsMenus: any[] = []
           if (pushToOtherBuildings && menu.companyId) {
             try {
-              const allBuildingsMenus = await getDocs(
-                query(collection(db, "companyMenus"), where("companyId", "==", menu.companyId))
+              const allBuildingsMenus = await phase3GetDocs<any>("companyMenus", [
+                { field: "companyId", operator: "==", value: menu.companyId },
+              ])
+              otherBuildingsMenus = allBuildingsMenus.filter(
+                (docData) =>
+                  docData.buildingId !== menu.buildingId &&
+                  docData.startDate === menu.startDate &&
+                  docData.endDate === menu.endDate
               )
-              otherBuildingsMenus = allBuildingsMenus.docs.filter(
-                (doc) => {
-                  const docData = doc.data()
-                  return (
-                    docData.buildingId !== menu.buildingId &&
-                    docData.startDate === menu.startDate &&
-                    docData.endDate === menu.endDate
-                  )
-                }
-              )
-              otherBuildingsMenus.forEach(doc => {
-                appliedBuildingIds.push(doc.data().buildingId)
-                appliedBuildingNames.push(doc.data().buildingName)
+              otherBuildingsMenus.forEach(docData => {
+                appliedBuildingIds.push(docData.buildingId)
+                appliedBuildingNames.push(docData.buildingName)
               })
             } catch (error) {
               console.error("[v0] Error fetching other buildings:", error)
@@ -5174,8 +5139,6 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
 
           // 2. Update combined menu document with company-specific change tracking
           try {
-            const combinedMenuRef = doc(db, "combinedMenus", menu.combinedMenuId)
-
             const companyChangeData = {
               companyId: menu.companyId,
               companyName: menu.companyName,
@@ -5190,24 +5153,28 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
                 subMealPlanId: cell.subMealPlanId,
                 changes: cell.changes,
               })),
-              changedAt: new Date(),
+              changedAt: new Date().toISOString(),
             }
 
-            const updates: any = { lastCompanyChangeAt: new Date() }
+            const existingCombined = await phase3GetDoc<any>("combinedMenus", menu.combinedMenuId)
+            const mergedCompanyChanges = { ...(existingCombined?.companyChanges || {}) }
+            mergedCompanyChanges[menu.companyId] = { ...(mergedCompanyChanges[menu.companyId] || {}) }
             appliedBuildingIds.forEach((bId, idx) => {
-              updates[`companyChanges.${menu.companyId}.${bId}`] = {
+              mergedCompanyChanges[menu.companyId][bId] = {
                 ...companyChangeData,
                 buildingId: bId,
                 buildingName: appliedBuildingNames[idx]
               }
             })
-            await updateDoc(combinedMenuRef, updates)
+            await phase3UpdateDoc("combinedMenus", menu.combinedMenuId, {
+              lastCompanyChangeAt: new Date().toISOString(),
+              companyChanges: mergedCompanyChanges,
+            })
 
             // 3. SYNC changes to combined menu's menuData
             try {
-              const combinedMenuSnap = await getDoc(combinedMenuRef)
-              if (combinedMenuSnap.exists()) {
-                const combinedMenuCurrentData = combinedMenuSnap.data()
+              if (existingCombined) {
+                const combinedMenuCurrentData = existingCombined
                 const combinedMenuData = JSON.parse(JSON.stringify(combinedMenuCurrentData.menuData || {}))
 
                 const getDefaultCompaniesForCell = (dateStr: string, sId: string, ssId: string, mpId: string, smpId: string) => {
@@ -5313,9 +5280,8 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
                   }
                 })
 
-                await updateDoc(combinedMenuRef, {
+                await phase3UpdateDoc("combinedMenus", menu.combinedMenuId, {
                   menuData: combinedMenuData,
-                  updatedAt: new Date(),
                 })
               }
             } catch (syncError) {
@@ -5328,9 +5294,8 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
           // 4. Update the actual company menu documents for the other buildings
           if (pushToOtherBuildings && otherBuildingsMenus.length > 0) {
             try {
-              for (const otherMenuDoc of otherBuildingsMenus) {
-                const otherMenu = otherMenuDoc.data()
-                const otherMenuId = otherMenuDoc.id
+              for (const otherMenu of otherBuildingsMenus) {
+                const otherMenuId = otherMenu.id
 
                 const updatedMenuData = JSON.parse(JSON.stringify(otherMenu.menuData || {}))
 
@@ -5378,9 +5343,8 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
                   }
                 })
 
-                await updateDoc(doc(db, "companyMenus", otherMenuId), {
+                await phase3UpdateDoc("companyMenus", otherMenuId, {
                   menuData: updatedMenuData,
-                  updatedAt: new Date(),
                 })
               }
             } catch (error) {
@@ -5433,7 +5397,7 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
             otherBuildingsCount: appliedBuildingIds.length - 1,
           }
 
-          await addDoc(collection(db, "updations"), combinedUpdationRecord)
+          await phase3AddDoc("updations", combinedUpdationRecord)
 
           // FIXED: Only create separate company record if it has relevant changes
           // This prevents duplicate u1 entries when the same item is added
@@ -5637,7 +5601,7 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
               createdAt: new Date(),
               createdBy: "user",
             }
-            await addDoc(collection(db, "updations"), updationRecord)
+            await phase3AddDoc("updations", updationRecord)
 
             // 2. SAVE INDIVIDUAL COMPANY RECORDS
             for (const updateData of Array.from(companySpecificUpdates.values())) {
@@ -5666,7 +5630,7 @@ export function MenuEditModal({ isOpen, onClose, menuId, menuType, onSave, prelo
                   sourcedFromCompanyName: companyObj.name,
                   sourcedFromCombinedMenuId: menuId
                 }
-                await addDoc(collection(db, "updations"), companyUpdationRecord)
+                await phase3AddDoc("updations", companyUpdationRecord)
               }
             }
           }

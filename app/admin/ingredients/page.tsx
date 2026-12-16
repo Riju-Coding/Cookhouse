@@ -57,9 +57,11 @@ import {
   FileDown,
   Info,
   Building2,
-  Truck
+  Truck,
+  Link2
 } from "lucide-react"
 import { IngredientsForm } from "@/components/admin/ingredients-form"
+import { IngredientsThreeWayLinkup } from "@/components/admin/ingredients-three-way-linkup"
 import {
   ingredientsService,
   templatesService,
@@ -72,6 +74,11 @@ import {
   taxTemplatesService,
   suppliersService,
   getEffectiveIngredientPrice,
+  ALL_RATE_UNITS,
+  isPackContainerUnit,
+  normalizePackRateToStandard,
+  parsePackSizeFromText,
+  type PackNetUnit,
   type Ingredient,
   type IngredientPriceRecord,
   type Template,
@@ -84,8 +91,9 @@ import {
   type TaxTemplate,
   type Supplier,
 } from "@/lib/firestore"
-import { doc, getDoc, setDoc, updateDoc, writeBatch } from "firebase/firestore"
+import { doc, FieldPath, getDoc, setDoc, updateDoc, writeBatch } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { bestEffortMirror, legacyIamFetch } from "@/lib/legacy-iam-client"
 import { NOV_2026_SHEET_ITEMS, type SheetRateItem } from "@/lib/novRatesData"
 import { toast } from "@/hooks/use-toast"
 
@@ -93,10 +101,35 @@ export interface SheetItemMapping {
   status: "MATCHED" | "UNMATCHED" | "NO_MATCH"
   masterId?: string
   masterName?: string
+  sheetItemName?: string
   matchedBy?: "auto" | "manual"
   applied?: boolean
   appliedAt?: string
   appliedRate?: number
+  updatedAt?: string
+}
+
+const sanitizeMappingEntry = (entry: SheetItemMapping): SheetItemMapping => {
+  const clean: SheetItemMapping = {
+    status: entry.status || "UNMATCHED",
+  }
+  if (entry.masterId !== undefined && entry.masterId !== null && entry.masterId !== "") clean.masterId = entry.masterId
+  if (entry.masterName !== undefined && entry.masterName !== null && entry.masterName !== "") clean.masterName = entry.masterName
+  if (entry.sheetItemName !== undefined && entry.sheetItemName !== null && entry.sheetItemName !== "") clean.sheetItemName = entry.sheetItemName
+  if (entry.matchedBy !== undefined && entry.matchedBy !== null) clean.matchedBy = entry.matchedBy
+  if (entry.applied !== undefined) clean.applied = Boolean(entry.applied)
+  if (entry.appliedAt !== undefined && entry.appliedAt !== null && entry.appliedAt !== "") clean.appliedAt = entry.appliedAt
+  if (entry.appliedRate !== undefined && entry.appliedRate !== null && !Number.isNaN(entry.appliedRate)) clean.appliedRate = Number(entry.appliedRate)
+  if (entry.updatedAt !== undefined && entry.updatedAt !== null && entry.updatedAt !== "") clean.updatedAt = entry.updatedAt
+  return clean
+}
+
+const sanitizeMappingsForFirestore = (mapObj: Record<string, SheetItemMapping>): Record<string, SheetItemMapping> => {
+  const out: Record<string, SheetItemMapping> = {}
+  for (const [k, v] of Object.entries(mapObj || {})) {
+    if (v) out[k] = sanitizeMappingEntry(v)
+  }
+  return out
 }
 
 // ─── Helper to normalize strings for intelligent auto-matching ──────────────
@@ -176,8 +209,8 @@ const findBestMatch = (
 }
 
 export default function IngredientsPage() {
-  // Navigation Tabs: "master" (Ingredients Master) or "migration" (1 Nov Rate Migration)
-  const [activeTab, setActiveTab] = useState<"master" | "migration">("master")
+  // Navigation Tabs: "master" (Ingredients Master), "migration" (1 Nov Rate Migration), "linkup3way" (3-Way Linkup)
+  const [activeTab, setActiveTab] = useState<"master" | "migration" | "linkup3way">("master")
 
   const [ingredients, setIngredients] = useState<Ingredient[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
@@ -230,12 +263,16 @@ export default function IngredientsPage() {
     effectiveDate: string
     price: string | number
     unit: string
+    packNetQty: string | number
+    packNetUnit: PackNetUnit
     session: string
     notes: string
   }>({
     effectiveDate: new Date().toISOString().split("T")[0],
     price: "",
     unit: "Kg",
+    packNetQty: "",
+    packNetUnit: "Gm",
     session: "Regular",
     notes: ""
   })
@@ -245,6 +282,8 @@ export default function IngredientsPage() {
   const [selectedIngredientForDefaultRate, setSelectedIngredientForDefaultRate] = useState<Ingredient | null>(null)
   const [defaultRateInput, setDefaultRateInput] = useState<string | number>("")
   const [defaultUnitInput, setDefaultUnitInput] = useState<string>("Kg")
+  const [defaultPackQtyInput, setDefaultPackQtyInput] = useState<string | number>("")
+  const [defaultPackUnitInput, setDefaultPackUnitInput] = useState<PackNetUnit>("Gm")
   const [isSavingDefaultRate, setIsSavingDefaultRate] = useState(false)
 
   // Date Simulation / Verification Inspector state
@@ -334,27 +373,56 @@ export default function IngredientsPage() {
   ) => {
     try {
       setMappingsLoading(true)
-      let loaded: Record<string, SheetItemMapping> | null = null
+      let firestoreLoaded: Record<string, SheetItemMapping> | null = null
+      let localLoaded: Record<string, SheetItemMapping> | null = null
 
-      // 1. Try loading from Firestore settings collection
+      // 1. Load from Cloud SQL first (with Firestore settings collection fallback)
       try {
-        const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
-        const snap = await getDoc(settingsDoc)
-        if (snap.exists() && snap.data()?.mappings) {
-          loaded = snap.data().mappings
+        const sqlRes = await legacyIamFetch<{ mappings: Record<string, SheetItemMapping> }>(
+          "/api/v1/erp/legacy/rate-mappings"
+        )
+        if (sqlRes?.mappings && Object.keys(sqlRes.mappings).length > 0) {
+          firestoreLoaded = sqlRes.mappings
+        } else {
+          const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
+          const snap = await getDoc(settingsDoc)
+          if (snap.exists() && snap.data()?.mappings) {
+            firestoreLoaded = snap.data().mappings
+          }
         }
       } catch (err) {
-        console.warn("Firestore mappings load notice:", err)
+        try {
+          const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
+          const snap = await getDoc(settingsDoc)
+          if (snap.exists() && snap.data()?.mappings) {
+            firestoreLoaded = snap.data().mappings
+          }
+        } catch (fsErr) {
+          console.warn("Mappings load notice:", err, fsErr)
+        }
       }
 
-      // 2. Fallback to localStorage
-      if (!loaded && typeof window !== "undefined") {
+      // 2. Also load localStorage (in case recent manual mappings were cached locally)
+      if (typeof window !== "undefined") {
         const saved = localStorage.getItem("nov_2026_rate_mappings")
         if (saved) {
           try {
-            loaded = JSON.parse(saved)
+            localLoaded = JSON.parse(saved)
           } catch (e) {
             console.error(e)
+          }
+        }
+      }
+
+      // 3. Build reverse index from live Ingredients' priceHistory (id === "pr_nov26_<sheetItem.id>")
+      const historyMatchedBySheetId = new Map<string, { master: Ingredient; priceRecord: IngredientPriceRecord }>()
+      for (const ing of currentIngredients) {
+        if (Array.isArray(ing.priceHistory)) {
+          for (const rec of ing.priceHistory) {
+            if (typeof rec.id === "string" && rec.id.startsWith("pr_nov26_")) {
+              const sheetId = rec.id.replace("pr_nov26_", "")
+              historyMatchedBySheetId.set(sheetId, { master: ing, priceRecord: rec })
+            }
           }
         }
       }
@@ -366,86 +434,257 @@ export default function IngredientsPage() {
 
       const ingMap = new Map(currentIngredients.map((i) => [i.id, i]))
       const initialMappings: Record<string, SheetItemMapping> = {}
+      let needsFirestoreResync = false
 
       for (const sheetItem of NOV_2026_SHEET_ITEMS) {
-        if (loaded && loaded[sheetItem.id]) {
-          const savedM = loaded[sheetItem.id]
-          const master = savedM.masterId ? ingMap.get(savedM.masterId) : null
-          const isAlreadyApplied = master?.priceHistory?.some(
-            (h) => h.effectiveDate === "2026-11-01" && Math.abs(h.price - sheetItem.rate) < 0.01
+        const fsM = firestoreLoaded?.[sheetItem.id]
+        const locM = localLoaded?.[sheetItem.id]
+        const histHit = historyMatchedBySheetId.get(sheetItem.id)
+
+        // Pick newest record between Firestore and localStorage (respect explicit unlinks/re-links)
+        let savedM: SheetItemMapping | undefined = fsM
+        if (locM && !fsM) {
+          savedM = locM
+          needsFirestoreResync = true
+        } else if (locM && fsM) {
+          const fsTime = fsM.updatedAt || fsM.appliedAt || ""
+          const locTime = locM.updatedAt || locM.appliedAt || ""
+          const locNewer =
+            locTime && fsTime
+              ? locTime > fsTime
+              : locTime && !fsTime
+              ? true
+              : !locTime &&
+                !fsTime &&
+                ((locM.status !== "UNMATCHED" && fsM.status === "UNMATCHED") ||
+                  (Boolean(locM.applied) && !fsM.applied) ||
+                  (locM.matchedBy === "manual" && fsM.matchedBy !== "manual"))
+          if (locNewer) {
+            savedM = locM
+            needsFirestoreResync = true
+          }
+        }
+
+        const savedTime = savedM?.updatedAt || savedM?.appliedAt || ""
+        const histTime = histHit ? histHit.priceRecord.updatedAt || histHit.priceRecord.createdAt || "" : ""
+        const explicitlyMovedOrUnlinked = Boolean(
+          savedM &&
+            ((savedM.status === "UNMATCHED" || savedM.status === "NO_MATCH") ||
+              (histHit && savedM.masterId && savedM.masterId !== histHit.master.id)) &&
+            (!histHit || !savedM.applied || (savedTime && histTime ? savedTime >= histTime : true))
+        )
+
+        if (histHit && !explicitlyMovedOrUnlinked) {
+          const entry: SheetItemMapping = {
+            status: "MATCHED",
+            masterId: histHit.master.id,
+            masterName: histHit.master.name,
+            sheetItemName: sheetItem.itemName,
+            matchedBy: savedM?.matchedBy || "manual",
+            applied: true,
+            appliedRate: Number(histHit.priceRecord.price ?? sheetItem.rate),
+          }
+          if (histHit.priceRecord.updatedAt || savedM?.appliedAt) {
+            entry.appliedAt = savedM?.appliedAt || histHit.priceRecord.updatedAt
+          }
+          if (!fsM || fsM.status !== "MATCHED" || !fsM.applied || fsM.masterId !== histHit.master.id) {
+            needsFirestoreResync = true
+          }
+          initialMappings[sheetItem.id] = sanitizeMappingEntry(entry)
+        } else if (savedM) {
+          const isExplicitUnmatched = savedM.status === "UNMATCHED"
+          const isExplicitNoMatch = savedM.status === "NO_MATCH"
+          const master =
+            !isExplicitUnmatched && !isExplicitNoMatch && savedM.masterId
+              ? ingMap.get(savedM.masterId)
+              : null
+          const isAlreadyApplied = Boolean(
+            !isExplicitUnmatched &&
+              !isExplicitNoMatch &&
+              master?.priceHistory?.some(
+                (h) => h.effectiveDate === "2026-11-01" && Math.abs(h.price - sheetItem.rate) < 0.01
+              )
           )
 
-          const resolvedStatus: "MATCHED" | "UNMATCHED" | "NO_MATCH" =
-            savedM.status === "NO_MATCH"
-              ? "NO_MATCH"
-              : master || isAlreadyApplied || savedM.applied || savedM.status === "MATCHED"
-              ? "MATCHED"
-              : "UNMATCHED"
+          const resolvedStatus: "MATCHED" | "UNMATCHED" | "NO_MATCH" = isExplicitNoMatch
+            ? "NO_MATCH"
+            : isExplicitUnmatched
+            ? "UNMATCHED"
+            : master || isAlreadyApplied || savedM.applied || savedM.status === "MATCHED"
+            ? "MATCHED"
+            : "UNMATCHED"
 
-          initialMappings[sheetItem.id] = {
+          const entry: SheetItemMapping = {
             ...savedM,
             status: resolvedStatus,
-            masterId: master ? master.id : savedM.masterId,
-            masterName: master ? master.name : savedM.masterName,
-            applied: isAlreadyApplied || savedM.applied || false,
-            appliedRate: isAlreadyApplied ? sheetItem.rate : savedM.appliedRate
+            sheetItemName: sheetItem.itemName,
+            applied: resolvedStatus === "MATCHED" ? isAlreadyApplied || Boolean(savedM.applied) : false,
           }
+          if (resolvedStatus === "MATCHED" && master) {
+            entry.masterId = master.id
+            entry.masterName = master.name
+          } else if (resolvedStatus !== "MATCHED") {
+            delete entry.masterId
+            delete entry.masterName
+            delete entry.appliedAt
+            delete entry.appliedRate
+          }
+          if (resolvedStatus === "MATCHED" && isAlreadyApplied) {
+            entry.appliedRate = sheetItem.rate
+          }
+          initialMappings[sheetItem.id] = sanitizeMappingEntry(entry)
         } else {
           // Auto Match with supplier comparison
           const match = findBestMatch(sheetItem, currentIngredients, resolveSupp)
           if (match) {
-            const isAlreadyApplied = match.master.priceHistory?.some(
-              (h) => h.effectiveDate === "2026-11-01" && Math.abs(h.price - sheetItem.rate) < 0.01
+            const isAlreadyApplied = Boolean(
+              match.master.priceHistory?.some(
+                (h) => h.effectiveDate === "2026-11-01" && Math.abs(h.price - sheetItem.rate) < 0.01
+              )
             )
-            initialMappings[sheetItem.id] = {
+            const entry: SheetItemMapping = {
               status: "MATCHED",
               masterId: match.master.id,
               masterName: match.master.name,
+              sheetItemName: sheetItem.itemName,
               matchedBy: "auto",
-              applied: !!isAlreadyApplied,
-              appliedRate: isAlreadyApplied ? sheetItem.rate : undefined
+              applied: isAlreadyApplied,
             }
+            if (isAlreadyApplied) {
+              entry.appliedRate = sheetItem.rate
+            }
+            initialMappings[sheetItem.id] = sanitizeMappingEntry(entry)
           } else {
             initialMappings[sheetItem.id] = {
-              status: "UNMATCHED"
+              status: "UNMATCHED",
+              sheetItemName: sheetItem.itemName,
             }
           }
         }
       }
 
       setMappings(initialMappings)
+
+      // Automatically heal Firestore if localStorage or priceHistory had newer/recovered entries
+      if (needsFirestoreResync) {
+        await saveMappingsToStorage(initialMappings, true)
+      }
     } finally {
       setMappingsLoading(false)
     }
   }
 
-  const saveMappingsToStorage = async (mapToSave: Record<string, SheetItemMapping>) => {
+  const withFirestoreTimeout = async <T,>(promise: Promise<T>, timeoutMs = 3000): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("FIRESTORE_TIMEOUT")), timeoutMs)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  const runFirestoreWithBoundedWait = async (
+    promise: Promise<unknown>,
+    label: string,
+    timeoutMs = 3000
+  ): Promise<"synced" | "background"> => {
+    try {
+      await withFirestoreTimeout(promise, timeoutMs)
+      return "synced"
+    } catch (err: any) {
+      if (err?.message === "FIRESTORE_TIMEOUT") {
+        // Let the underlying Firestore write finish in the background without trapping the modal loader
+        promise.catch((bgErr: any) => {
+          console.error(`Background Firestore sync failed (${label}):`, bgErr)
+          toast({
+            title: "Cloud Sync Warning",
+            description: `${label} saved locally, but Firestore sync failed: ${bgErr?.message || "Unknown error"}`,
+            variant: "destructive",
+          })
+        })
+        return "background"
+      }
+      throw err
+    }
+  }
+
+  const saveMappingsToStorage = async (
+    mapToSave: Record<string, SheetItemMapping>,
+    silent = false,
+    singleChangedKey?: string
+  ) => {
     setIsSavingMappings(true)
+    const sanitized = sanitizeMappingsForFirestore(mapToSave)
+    const nowIso = new Date().toISOString()
     try {
       if (typeof window !== "undefined") {
-        localStorage.setItem("nov_2026_rate_mappings", JSON.stringify(mapToSave))
+        localStorage.setItem("nov_2026_rate_mappings", JSON.stringify(sanitized))
       }
-      const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
-      await setDoc(
-        settingsDoc,
-        {
-          mappings: mapToSave,
-          updatedAt: new Date().toISOString(),
-          itemCount: Object.keys(mapToSave).length
-        },
-        { merge: true }
-      )
-    } catch (err) {
-      console.warn("Could not sync mappings to Firestore:", err)
+      await legacyIamFetch("/api/v1/erp/legacy/rate-mappings", {
+        method: "PUT",
+        body: JSON.stringify(
+          singleChangedKey && sanitized[singleChangedKey]
+            ? { singleKey: singleChangedKey, mapping: sanitized[singleChangedKey] }
+            : { mappings: sanitized }
+        ),
+      })
+
+      await bestEffortMirror(async () => {
+        const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
+        if (singleChangedKey && sanitized[singleChangedKey]) {
+          try {
+            await runFirestoreWithBoundedWait(
+              updateDoc(
+                settingsDoc,
+                new FieldPath("mappings", singleChangedKey),
+                sanitized[singleChangedKey],
+                "updatedAt",
+                nowIso,
+                "itemCount",
+                Object.keys(sanitized).length
+              ),
+              "Mapping update"
+            )
+            return
+          } catch (updateErr: any) {
+            if (updateErr?.code !== "not-found") {
+              throw updateErr
+            }
+          }
+        }
+        await runFirestoreWithBoundedWait(
+          setDoc(settingsDoc, {
+            mappings: sanitized,
+            updatedAt: nowIso,
+            itemCount: Object.keys(sanitized).length
+          }),
+          "Mappings save"
+        )
+      })
+    } catch (err: any) {
+      console.error("Failed to sync mappings to Firestore:", err)
+      if (!silent) {
+        toast({
+          title: "Cloud Sync Warning",
+          description: `Mapping saved locally, but Firestore sync failed: ${err?.message || "Unknown error"}`,
+          variant: "destructive"
+        })
+      }
     } finally {
       setIsSavingMappings(false)
     }
   }
 
   // ─── Re-run Auto-Matcher across All Items ───────────────────────────────
-  const handleRunAutoMatcher = () => {
+  const handleRunAutoMatcher = async () => {
     const updated = { ...mappings }
     let matchedCount = 0
+    const nowIso = new Date().toISOString()
 
     sheetItems.forEach((sheetItem) => {
       if (updated[sheetItem.id]?.matchedBy === "manual" || updated[sheetItem.id]?.applied) {
@@ -455,18 +694,20 @@ export default function IngredientsPage() {
       const match = findBestMatch(sheetItem, ingredients, (m) => getMasterSupplierName(m))
       if (match) {
         matchedCount++
-        updated[sheetItem.id] = {
+        updated[sheetItem.id] = sanitizeMappingEntry({
           ...updated[sheetItem.id],
           status: "MATCHED",
           masterId: match.master.id,
           masterName: match.master.name,
-          matchedBy: "auto"
-        }
+          sheetItemName: sheetItem.itemName,
+          matchedBy: "auto",
+          updatedAt: nowIso
+        })
       }
     })
 
     setMappings(updated)
-    saveMappingsToStorage(updated)
+    await saveMappingsToStorage(updated)
     toast({
       title: "Auto-Matcher Finished",
       description: `Matched ${matchedCount} items automatically with high confidence.`,
@@ -474,7 +715,7 @@ export default function IngredientsPage() {
   }
 
   // ─── Mark Item as "No Match Found" ──────────────────────────────────────
-  const handleToggleNoMatch = (sheetItem: SheetRateItem) => {
+  const handleToggleNoMatch = async (sheetItem: SheetRateItem) => {
     const current = mappings[sheetItem.id]
     const nextStatus: "UNMATCHED" | "NO_MATCH" =
       current?.status === "NO_MATCH" ? "UNMATCHED" : "NO_MATCH"
@@ -483,14 +724,13 @@ export default function IngredientsPage() {
       ...mappings,
       [sheetItem.id]: {
         status: nextStatus,
-        masterId: undefined,
-        masterName: undefined,
-        matchedBy: undefined,
-        applied: false
+        sheetItemName: sheetItem.itemName,
+        applied: false,
+        updatedAt: new Date().toISOString()
       }
     }
     setMappings(updated)
-    saveMappingsToStorage(updated)
+    await saveMappingsToStorage(updated, false, sheetItem.id)
 
     toast({
       title: nextStatus === "NO_MATCH" ? "Marked as No Match Found" : "Status Reset to Pending",
@@ -520,25 +760,27 @@ export default function IngredientsPage() {
     }
   }
 
-  // ─── Confirm Manual Match Only (In Memory) ──────────────────────────────
-  const handleConfirmManualMatch = () => {
+  // ─── Confirm Manual Match Only ──────────────────────────────────────────
+  const handleConfirmManualMatch = async () => {
     if (!mappingModalItem || !selectedMasterForModal) return
 
     const updated: Record<string, SheetItemMapping> = {
       ...mappings,
-      [mappingModalItem.id]: {
+      [mappingModalItem.id]: sanitizeMappingEntry({
         status: "MATCHED" as const,
         masterId: selectedMasterForModal.id,
         masterName: selectedMasterForModal.name,
+        sheetItemName: mappingModalItem.itemName,
         matchedBy: "manual" as const,
-        applied: mappings[mappingModalItem.id]?.applied || false
-      }
+        applied: Boolean(mappings[mappingModalItem.id]?.applied),
+        updatedAt: new Date().toISOString()
+      })
     }
 
     setMappings(updated)
-    saveMappingsToStorage(updated)
     setMappingModalItem(null)
     setSelectedMasterForModal(null)
+    await saveMappingsToStorage(updated, false, mappingModalItem.id)
 
     toast({
       title: "Item Mapped Successfully",
@@ -601,33 +843,36 @@ export default function IngredientsPage() {
       }
 
       await ingredientsService.update(selectedMasterForModal.id, updatePayload)
+      await cleanupOldSheetRateFromIngredients(mappingModalItem.id, selectedMasterForModal.id)
 
       const updatedIng = { ...selectedMasterForModal, ...updatePayload }
       setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
 
+      const nowIso = new Date().toISOString()
       const newMappings: Record<string, SheetItemMapping> = {
         ...mappings,
-        [mappingModalItem.id]: {
+        [mappingModalItem.id]: sanitizeMappingEntry({
           status: "MATCHED" as const,
           masterId: selectedMasterForModal.id,
           masterName: selectedMasterForModal.name,
+          sheetItemName: mappingModalItem.itemName,
           matchedBy: "manual" as const,
           applied: true,
-          appliedAt: new Date().toISOString(),
-          appliedRate: Number(mappingModalItem.rate)
-        }
+          appliedAt: nowIso,
+          appliedRate: Number(mappingModalItem.rate),
+          updatedAt: nowIso
+        })
       }
 
       setMappings(newMappings)
-      saveMappingsToStorage(newMappings)
+      setMappingModalItem(null)
+      setSelectedMasterForModal(null)
+      await saveMappingsToStorage(newMappings, false, mappingModalItem.id)
 
       toast({
         title: "1 Nov Rate Applied & Matched! 🎉",
         description: `"${mappingModalItem.itemName}" applied as 1 Nov rate (₹${mappingModalItem.rate}) to "${selectedMasterForModal.name}". Moved from Pending to Matched.`,
       })
-
-      setMappingModalItem(null)
-      setSelectedMasterForModal(null)
     } catch (err: any) {
       console.error("Failed to apply final rate:", err)
       toast({
@@ -714,20 +959,23 @@ export default function IngredientsPage() {
       const updatedIng = { ...masterIng, ...updatePayload }
       setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
 
+      const nowIso = new Date().toISOString()
       const newMappings: Record<string, SheetItemMapping> = {
         ...mappings,
-        [item.id]: {
+        [item.id]: sanitizeMappingEntry({
           status: "MATCHED",
           masterId: masterIng.id,
           masterName: masterIng.name,
+          sheetItemName: item.itemName,
           matchedBy: mapping.matchedBy || "manual",
           applied: true,
-          appliedAt: new Date().toISOString(),
-          appliedRate: Number(item.rate)
-        }
+          appliedAt: nowIso,
+          appliedRate: Number(item.rate),
+          updatedAt: nowIso
+        })
       }
       setMappings(newMappings)
-      saveMappingsToStorage(newMappings)
+      await saveMappingsToStorage(newMappings)
 
       toast({
         title: "1 Nov Rate Applied! ✨",
@@ -774,6 +1022,7 @@ export default function IngredientsPage() {
       const BATCH_SIZE = 40
       for (let i = 0; i < readyItems.length; i += BATCH_SIZE) {
         const chunk = readyItems.slice(i, i + BATCH_SIZE)
+        const sqlUpdates: Array<{ id: string; data: Record<string, any> }> = []
         const batch = writeBatch(db)
 
         for (const item of chunk) {
@@ -826,6 +1075,7 @@ export default function IngredientsPage() {
             updatedAt: new Date().toISOString()
           }
 
+          sqlUpdates.push({ id: masterIng.id, data: updatePayload })
           const docRef = doc(db, "ingredients", masterIng.id)
           batch.update(docRef, updatePayload)
 
@@ -834,16 +1084,25 @@ export default function IngredientsPage() {
             ...updatePayload
           })
 
-          newMappings[item.id] = {
+          const nowIso = new Date().toISOString()
+          newMappings[item.id] = sanitizeMappingEntry({
             ...mapping,
             status: "MATCHED",
+            sheetItemName: item.itemName,
             applied: true,
-            appliedAt: new Date().toISOString(),
-            appliedRate: Number(item.rate)
-          }
+            appliedAt: nowIso,
+            appliedRate: Number(item.rate),
+            updatedAt: nowIso
+          })
         }
 
-        await batch.commit()
+        if (sqlUpdates.length > 0) {
+          await legacyIamFetch("/api/v1/erp/legacy/ingredients", {
+            method: "PATCH",
+            body: JSON.stringify({ updates: sqlUpdates }),
+          })
+        }
+        await bestEffortMirror(() => batch.commit())
         setBulkProgress({
           current: Math.min(i + BATCH_SIZE, readyItems.length),
           total: readyItems.length
@@ -868,6 +1127,162 @@ export default function IngredientsPage() {
     } finally {
       setIsApplyingBulk(false)
     }
+  }
+
+  // ─── Cleanup stale pr_nov26_<sheetItemId> records on previous master ─────
+  const cleanupOldSheetRateFromIngredients = async (sheetItemId: string, keepMasterId?: string) => {
+    const targetRecId = `pr_nov26_${sheetItemId}`
+    const staleOwners = ingredients.filter(
+      (ing) =>
+        ing.id !== keepMasterId &&
+        Array.isArray(ing.priceHistory) &&
+        ing.priceHistory.some((rec) => rec.id === targetRecId)
+    )
+    if (staleOwners.length === 0) return
+
+    const todayStr = new Date().toISOString().split("T")[0]
+    const updatedMap = new Map<string, Ingredient>()
+
+    for (const oldIng of staleOwners) {
+      const filteredHistory = (oldIng.priceHistory || []).filter((rec) => rec.id !== targetRecId)
+      let updatePayload: Partial<Ingredient>
+      if (filteredHistory.length > 0) {
+        const latestActive = getEffectiveIngredientPrice(
+          { ...oldIng, priceHistory: filteredHistory },
+          todayStr
+        )
+        updatePayload = {
+          price: latestActive.price,
+          rate: latestActive.price,
+          cost: latestActive.price,
+          priceUnit: latestActive.unit,
+          priceEffectiveDate: latestActive.effectiveDate,
+          priceSession: latestActive.session || "",
+          priceHistory: filteredHistory,
+        }
+      } else {
+        updatePayload = {
+          priceHistory: [],
+          priceEffectiveDate: "",
+          priceSession: "",
+        }
+      }
+      try {
+        await runFirestoreWithBoundedWait(
+          ingredientsService.update(oldIng.id, updatePayload),
+          `Previous link cleanup (${oldIng.name})`
+        )
+        updatedMap.set(oldIng.id, { ...oldIng, ...updatePayload })
+      } catch (cleanupErr) {
+        console.warn("Skipping stale cleanup on ingredient:", oldIng.id, cleanupErr)
+      }
+    }
+
+    if (updatedMap.size > 0) {
+      setIngredients((prev) => prev.map((ing) => updatedMap.get(ing.id) || ing))
+    }
+  }
+
+  // ─── Reusable Store Rate -> Master Linker (for 3-Way Tab) ───────────────
+  const handleLinkStoreItemToMaster = async (
+    sheetItem: SheetRateItem,
+    master: Ingredient,
+    applyRateNow: boolean
+  ) => {
+    const nowIso = new Date().toISOString()
+    await cleanupOldSheetRateFromIngredients(sheetItem.id, master.id)
+
+    if (applyRateNow) {
+      const effectiveDateStr = effectiveDateInput || "2026-11-01"
+      const sessionStr = sessionInput || "01 Nov 2026 Revision"
+      const existingHistory = Array.isArray(master.priceHistory) ? [...master.priceHistory] : []
+
+      const newRecord: IngredientPriceRecord = {
+        id: `pr_nov26_${sheetItem.id}`,
+        effectiveDate: effectiveDateStr,
+        price: Number(sheetItem.rate),
+        unit: sheetItem.unit || master.priceUnit || master.u1 || "Kg",
+        session: sessionStr,
+        notes: `01 Nov Rate Sheet (${sheetItem.supplier || ""}, Cat: ${sheetItem.category || ""})`,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      }
+
+      const existingIdx = existingHistory.findIndex(
+        (h) => h.effectiveDate === effectiveDateStr && (h.session || "Regular") === sessionStr
+      )
+      const updatedHistory = [...existingHistory]
+      if (existingIdx >= 0) updatedHistory[existingIdx] = newRecord
+      else updatedHistory.push(newRecord)
+      updatedHistory.sort((a, b) => (a.effectiveDate || "").localeCompare(b.effectiveDate || ""))
+
+      const todayStr = new Date().toISOString().split("T")[0]
+      const latestActive = getEffectiveIngredientPrice(
+        { ...master, priceHistory: updatedHistory },
+        todayStr >= effectiveDateStr ? todayStr : effectiveDateStr
+      )
+
+      const updatePayload: Partial<Ingredient> = {
+        price: latestActive.price,
+        rate: latestActive.price,
+        cost: latestActive.price,
+        priceUnit: latestActive.unit,
+        priceEffectiveDate: latestActive.effectiveDate,
+        priceSession: latestActive.session || sessionStr,
+        priceHistory: updatedHistory,
+      }
+
+      await runFirestoreWithBoundedWait(
+        ingredientsService.update(master.id, updatePayload),
+        `Rate update (${master.name})`
+      )
+      const updatedIng = { ...master, ...updatePayload }
+      setIngredients((prev) => prev.map((ing) => (ing.id === updatedIng.id ? updatedIng : ing)))
+    }
+
+    const prevMapping = mappings[sheetItem.id]
+    const isSameMaster = prevMapping?.masterId === master.id
+    const newMappings: Record<string, SheetItemMapping> = {
+      ...mappings,
+      [sheetItem.id]: sanitizeMappingEntry({
+        status: "MATCHED",
+        masterId: master.id,
+        masterName: master.name,
+        sheetItemName: sheetItem.itemName,
+        matchedBy: "manual",
+        applied: applyRateNow || (isSameMaster && Boolean(prevMapping?.applied)),
+        appliedAt: applyRateNow ? nowIso : isSameMaster ? prevMapping?.appliedAt : undefined,
+        appliedRate: applyRateNow ? Number(sheetItem.rate) : isSameMaster ? prevMapping?.appliedRate : undefined,
+        updatedAt: nowIso
+      })
+    }
+    await saveMappingsToStorage(newMappings, false, sheetItem.id)
+    setMappings(newMappings)
+
+    toast({
+      title: applyRateNow ? "Store Rate Applied & Linked!" : "Store Item Linked!",
+      description: `"${sheetItem.itemName}" linked to "${master.name}".`,
+    })
+  }
+
+  const handleUnlinkStoreItemFromMaster = async (sheetItem: SheetRateItem) => {
+    const nowIso = new Date().toISOString()
+    await cleanupOldSheetRateFromIngredients(sheetItem.id)
+    const newMappings: Record<string, SheetItemMapping> = {
+      ...mappings,
+      [sheetItem.id]: sanitizeMappingEntry({
+        status: "UNMATCHED",
+        sheetItemName: sheetItem.itemName,
+        applied: false,
+        updatedAt: nowIso,
+      }),
+    }
+    await saveMappingsToStorage(newMappings, false, sheetItem.id)
+    setMappings(newMappings)
+    toast({
+      title: "Store Item Unlinked",
+      description: `"${sheetItem.itemName}" moved back to Unmatched.`,
+    })
   }
 
   // ─── Filter & Categorization Helpers ─────────────────────────────────────
@@ -1061,8 +1476,11 @@ export default function IngredientsPage() {
   const openDefaultRateEdit = (ingredient: Ingredient) => {
     setSelectedIngredientForDefaultRate(ingredient)
     const eff = getEffectiveIngredientPrice(ingredient)
+    const detected = parsePackSizeFromText(ingredient.packing) || parsePackSizeFromText(ingredient.name)
     setDefaultRateInput(eff.defaultPrice > 0 ? eff.defaultPrice : "")
     setDefaultUnitInput(ingredient.priceUnit || ingredient.u1 || "Kg")
+    setDefaultPackQtyInput(ingredient.packNetQty ?? detected?.qty ?? "")
+    setDefaultPackUnitInput(ingredient.packNetUnit || detected?.unit || "Gm")
     setIsDefaultRateModalOpen(true)
   }
 
@@ -1076,12 +1494,17 @@ export default function IngredientsPage() {
 
     setIsSavingDefaultRate(true)
     try {
+      const unitToSave = defaultUnitInput || selectedIngredientForDefaultRate.u1 || "Kg"
+      const parsedPackQty = Number(defaultPackQtyInput)
       const updatePayload: Partial<Ingredient> = {
         price: numRate,
         rate: numRate,
         cost: numRate,
-        priceUnit: defaultUnitInput || selectedIngredientForDefaultRate.u1 || "Kg",
-        u1: defaultUnitInput || selectedIngredientForDefaultRate.u1 || "Kg"
+        priceUnit: unitToSave,
+        u1: unitToSave,
+        ...(Number.isFinite(parsedPackQty) && parsedPackQty > 0
+          ? { packNetQty: parsedPackQty, packNetUnit: defaultPackUnitInput }
+          : {}),
       }
 
       await ingredientsService.update(selectedIngredientForDefaultRate.id, updatePayload)
@@ -1104,10 +1527,13 @@ export default function IngredientsPage() {
   const openPriceModal = (ingredient: Ingredient) => {
     setSelectedIngredientForPrice(ingredient)
     const eff = getEffectiveIngredientPrice(ingredient)
+    const detected = parsePackSizeFromText(ingredient.packing) || parsePackSizeFromText(ingredient.name)
     setPriceFormData({
       effectiveDate: new Date().toISOString().split("T")[0],
       price: eff.price > 0 ? eff.price : "",
       unit: eff.unit || ingredient.priceUnit || ingredient.u1 || "Kg",
+      packNetQty: eff.packNetQty ?? ingredient.packNetQty ?? detected?.qty ?? "",
+      packNetUnit: eff.packNetUnit || ingredient.packNetUnit || detected?.unit || "Gm",
       session: "Regular",
       notes: ""
     })
@@ -1129,11 +1555,16 @@ export default function IngredientsPage() {
 
     setIsSavingPrice(true)
     try {
+      const unitToSave = priceFormData.unit || selectedIngredientForPrice.u1 || "Kg"
+      const parsedPackQty = Number(priceFormData.packNetQty)
+      const hasPack = isPackContainerUnit(unitToSave) && Number.isFinite(parsedPackQty) && parsedPackQty > 0
+
       const newRecord: IngredientPriceRecord = {
         id: `pr_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
         effectiveDate: priceFormData.effectiveDate,
         price: numericPrice,
-        unit: priceFormData.unit || selectedIngredientForPrice.u1 || "Kg",
+        unit: unitToSave,
+        ...(hasPack ? { packNetQty: parsedPackQty, packNetUnit: priceFormData.packNetUnit } : {}),
         session: priceFormData.session?.trim() || "Regular",
         notes: priceFormData.notes?.trim() || "",
         createdAt: new Date().toISOString(),
@@ -1162,7 +1593,11 @@ export default function IngredientsPage() {
 
       const todayStr = new Date().toISOString().split("T")[0]
       const latestActive = getEffectiveIngredientPrice(
-        { ...selectedIngredientForPrice, priceHistory: updatedHistory },
+        {
+          ...selectedIngredientForPrice,
+          ...(hasPack ? { packNetQty: parsedPackQty, packNetUnit: priceFormData.packNetUnit } : {}),
+          priceHistory: updatedHistory
+        },
         todayStr
       )
 
@@ -1173,7 +1608,10 @@ export default function IngredientsPage() {
         priceUnit: latestActive.unit,
         priceEffectiveDate: latestActive.effectiveDate,
         priceSession: latestActive.session || "Regular",
-        priceHistory: updatedHistory
+        priceHistory: updatedHistory,
+        ...(latestActive.packNetQty && latestActive.packNetUnit
+          ? { packNetQty: latestActive.packNetQty, packNetUnit: latestActive.packNetUnit }
+          : {}),
       }
 
       await ingredientsService.update(selectedIngredientForPrice.id, updatePayload)
@@ -1265,7 +1703,7 @@ export default function IngredientsPage() {
       {/* ─── Top Level Tab Navigation ────────────────────────────────────────── */}
       <Tabs
         value={activeTab}
-        onValueChange={(val) => setActiveTab(val as "master" | "migration")}
+        onValueChange={(val) => setActiveTab(val as "master" | "migration" | "linkup3way")}
         className="space-y-6"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b pb-4">
@@ -1281,7 +1719,7 @@ export default function IngredientsPage() {
             </p>
           </div>
 
-          <TabsList className="grid w-full sm:w-auto grid-cols-2 h-11 p-1 bg-slate-100 rounded-lg">
+          <TabsList className="grid w-full sm:w-auto grid-cols-3 h-11 p-1 bg-slate-100 rounded-lg">
             <TabsTrigger
               value="master"
               className="text-xs sm:text-sm font-semibold flex items-center gap-2 data-[state=active]:bg-white data-[state=active]:text-slate-900 shadow-2xs"
@@ -1307,6 +1745,13 @@ export default function IngredientsPage() {
                   All Matched ({metrics.matched})
                 </Badge>
               )}
+            </TabsTrigger>
+            <TabsTrigger
+              value="linkup3way"
+              className="text-xs sm:text-sm font-semibold flex items-center gap-2 data-[state=active]:bg-white data-[state=active]:text-indigo-800 shadow-2xs"
+            >
+              <Link2 className="h-4 w-4 text-indigo-600" />
+              <span>3-Way Data Linkup</span>
             </TabsTrigger>
           </TabsList>
         </div>
@@ -2162,6 +2607,23 @@ export default function IngredientsPage() {
             )}
           </Card>
         </TabsContent>
+
+        {/* ═══════════════════════════════════════════════════════════════════════
+            TAB 3: 3-WAY DATA LINKUP HUB (OLD SQL <-> MAIN INGREDIENT <-> STORE RATE)
+        ═══════════════════════════════════════════════════════════════════════ */}
+        <TabsContent value="linkup3way" className="space-y-6 mt-0">
+          <IngredientsThreeWayLinkup
+            isActiveTab={activeTab === "linkup3way"}
+            ingredients={ingredients}
+            templates={templates}
+            suppliers={suppliers}
+            sheetItems={sheetItems}
+            mappings={mappings}
+            getMasterSupplierName={getMasterSupplierName}
+            onLinkStoreItemToMaster={handleLinkStoreItemToMaster}
+            onUnlinkStoreItem={handleUnlinkStoreItemFromMaster}
+          />
+        </TabsContent>
       </Tabs>
 
       {/* ─── Modal: Manual Master Ingredient Search & Match ──────────────────── */}
@@ -2492,11 +2954,18 @@ export default function IngredientsPage() {
                       ₹{effToday.price.toFixed(2)}
                       <span className="text-xs font-normal text-emerald-900 ml-1">/ {effToday.unit}</span>
                     </div>
-                    <span className="text-[10px] font-medium text-emerald-700">
-                      {effToday.rateType === "dynamic"
-                        ? `Dynamic (${effToday.effectiveDate})`
-                        : "Default rate active"}
-                    </span>
+                    {(() => {
+                      const norm = normalizePackRateToStandard(effToday.price, effToday.unit, effToday.packNetQty, effToday.packNetUnit)
+                      return (
+                        <span className="text-[10px] font-medium text-emerald-700 block">
+                          {norm
+                            ? `${effToday.packNetQty} ${effToday.packNetUnit} ≈ ₹${norm.perKgOrLtrPrice.toFixed(2)} / ${norm.standardUnit}`
+                            : effToday.rateType === "dynamic"
+                              ? `Dynamic (${effToday.effectiveDate})`
+                              : "Default rate active"}
+                        </span>
+                      )
+                    })()}
                   </div>
 
                   <div className="bg-purple-50 border border-purple-200 rounded-lg p-2.5">
@@ -2557,19 +3026,15 @@ export default function IngredientsPage() {
                   <Label htmlFor="priceUnit" className="text-xs font-medium">
                     Unit
                   </Label>
-                  <select
+                    <select
                     id="priceUnit"
                     value={priceFormData.unit}
                     onChange={(e) => setPriceFormData({ ...priceFormData, unit: e.target.value })}
                     className="w-full h-9 rounded-md border border-input bg-white px-3 py-1 text-xs shadow-2xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    <option value="Kg">Kg</option>
-                    <option value="Gm">Gm</option>
-                    <option value="Ltr">Ltr</option>
-                    <option value="Ml">Ml</option>
-                    <option value="Pcs">Pcs</option>
-                    <option value="Packet">Packet</option>
-                    <option value="Box">Box</option>
+                    {ALL_RATE_UNITS.map((u) => (
+                      <option key={u} value={u}>{u}</option>
+                    ))}
                   </select>
                 </div>
 
@@ -2586,6 +3051,49 @@ export default function IngredientsPage() {
                   />
                 </div>
               </div>
+
+              {(isPackContainerUnit(priceFormData.unit) || Number(priceFormData.packNetQty) > 0) && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-center rounded-lg border border-emerald-200 bg-emerald-50/60 p-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <Label className="text-[11px] font-semibold text-emerald-900 whitespace-nowrap">Pack Net Qty *</Label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      placeholder="e.g. 230"
+                      value={priceFormData.packNetQty}
+                      onChange={(e) => setPriceFormData({ ...priceFormData, packNetQty: e.target.value })}
+                      className="h-8 text-xs bg-white"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Label className="text-[11px] font-semibold text-emerald-900 whitespace-nowrap">Net Unit</Label>
+                    <select
+                      value={priceFormData.packNetUnit}
+                      onChange={(e) => setPriceFormData({ ...priceFormData, packNetUnit: e.target.value as PackNetUnit })}
+                      className="w-full h-8 rounded-md border border-input bg-white px-2 text-xs"
+                    >
+                      <option value="Gm">Gm</option>
+                      <option value="Kg">Kg</option>
+                      <option value="Ml">Ml</option>
+                      <option value="Ltr">Ltr</option>
+                      <option value="Pcs">Pcs</option>
+                    </select>
+                  </div>
+                  <div className="text-[11px] text-emerald-800 font-medium">
+                    {(() => {
+                      const norm = normalizePackRateToStandard(
+                        Number(priceFormData.price || 0),
+                        priceFormData.unit,
+                        Number(priceFormData.packNetQty || 0),
+                        priceFormData.packNetUnit
+                      )
+                      return norm
+                        ? `Dispatch Normalized: ₹${norm.perKgOrLtrPrice.toFixed(2)} / ${norm.standardUnit} (₹${norm.perBasePrice.toFixed(3)}/${norm.baseUnit})`
+                        : `Enter pack weight (e.g. 230 Gm) for auto-conversion`
+                    })()}
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-col sm:flex-row items-center gap-3 pt-1">
                 <Input
@@ -2673,6 +3181,17 @@ export default function IngredientsPage() {
                                 <span className="text-[11px] text-muted-foreground ml-1">
                                   / {rec.unit}
                                 </span>
+                                {(() => {
+                                  const pQty = rec.packNetQty ?? selectedIngredientForPrice?.packNetQty
+                                  const pUnit = rec.packNetUnit || selectedIngredientForPrice?.packNetUnit
+                                  const norm = normalizePackRateToStandard(Number(rec.price), rec.unit, pQty, pUnit)
+                                  if (!norm) return null
+                                  return (
+                                    <span className="block text-[10px] text-slate-500">
+                                      ({pQty} {pUnit} ≈ ₹{norm.perKgOrLtrPrice.toFixed(2)}/{norm.standardUnit})
+                                    </span>
+                                  )
+                                })()}
                               </TableCell>
                               <TableCell className="py-2.5 text-xs text-slate-700">
                                 <span className="font-medium bg-slate-100 px-2 py-0.5 rounded text-[11px]">
@@ -2737,6 +3256,20 @@ export default function IngredientsPage() {
                     <strong className="text-sm font-bold text-emerald-700">
                       ₹{simulatedPriceResult.price.toFixed(2)} / {simulatedPriceResult.unit}
                     </strong>
+                    {(() => {
+                      const norm = normalizePackRateToStandard(
+                        simulatedPriceResult.price,
+                        simulatedPriceResult.unit,
+                        simulatedPriceResult.packNetQty,
+                        simulatedPriceResult.packNetUnit
+                      )
+                      if (!norm) return null
+                      return (
+                        <span className="text-[11px] font-medium text-emerald-800">
+                          ({simulatedPriceResult.packNetQty} {simulatedPriceResult.packNetUnit} ≈ ₹{norm.perKgOrLtrPrice.toFixed(2)}/{norm.standardUnit})
+                        </span>
+                      )
+                    })()}
                     <Badge
                       variant="outline"
                       className={`text-[10px] px-1.5 py-0 ${
@@ -2811,15 +3344,53 @@ export default function IngredientsPage() {
                 onChange={(e) => setDefaultUnitInput(e.target.value)}
                 className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-2xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                <option value="Kg">Kg</option>
-                <option value="Gm">Gm</option>
-                <option value="Ltr">Ltr</option>
-                <option value="Ml">Ml</option>
-                <option value="Pcs">Pcs</option>
-                <option value="Packet">Packet</option>
-                <option value="Box">Box</option>
+                {ALL_RATE_UNITS.map((u) => (
+                  <option key={u} value={u}>{u}</option>
+                ))}
               </select>
             </div>
+
+            {(isPackContainerUnit(defaultUnitInput) || Number(defaultPackQtyInput) > 0) && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 space-y-2">
+                <Label className="text-[11px] font-semibold text-emerald-900">
+                  Pack Net Weight / Volume (per {defaultUnitInput})
+                </Label>
+                <div className="grid grid-cols-2 gap-2">
+                  <Input
+                    type="number"
+                    step="0.01"
+                    placeholder="e.g. 230"
+                    value={defaultPackQtyInput}
+                    onChange={(e) => setDefaultPackQtyInput(e.target.value)}
+                    className="h-8 text-xs bg-white"
+                  />
+                  <select
+                    value={defaultPackUnitInput}
+                    onChange={(e) => setDefaultPackUnitInput(e.target.value as PackNetUnit)}
+                    className="w-full h-8 rounded-md border border-input bg-white px-2 text-xs"
+                  >
+                    <option value="Gm">Gm</option>
+                    <option value="Kg">Kg</option>
+                    <option value="Ml">Ml</option>
+                    <option value="Ltr">Ltr</option>
+                    <option value="Pcs">Pcs</option>
+                  </select>
+                </div>
+                {(() => {
+                  const norm = normalizePackRateToStandard(
+                    Number(defaultRateInput || 0),
+                    defaultUnitInput,
+                    Number(defaultPackQtyInput || 0),
+                    defaultPackUnitInput
+                  )
+                  return norm ? (
+                    <p className="text-[11px] font-medium text-emerald-800">
+                      Auto Dispatch Rate: <strong>₹{norm.perKgOrLtrPrice.toFixed(2)} / {norm.standardUnit}</strong>
+                    </p>
+                  ) : null
+                })()}
+              </div>
+            )}
           </div>
 
           <DialogFooter className="border-t pt-3 flex items-center justify-between">

@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from "react"
 import { db } from "@/lib/firebase"
-import { collection, getDocs } from "firebase/firestore"
+import { doc, updateDoc } from "firebase/firestore"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { accessPathsService, type AccessPath } from "@/lib/firestore/accessPathsService"
 import { rolesService, type Role } from "@/lib/firestore/rolesService"
 import { useAuth } from "@/hooks/use-auth"
@@ -71,6 +72,7 @@ const ROUTE_GROUPS: Record<string, { label: string; icon: string }> = {
 function getRouteGroup(routePath: string): string {
   const routeToGroup: Record<string, string> = {
     "/admin/ingredients": "ingredients",
+    "/admin/stock-management": "ingredients",
     "/admin/gp": "ingredients",
     "/admin/subgp": "ingredients",
     "/admin/templates": "master",
@@ -126,6 +128,14 @@ const PRESETS: Record<string, { label: string; description: string; routes: stri
       "/admin/services", "/admin/sub-services", "/admin/updations",
     ],
   },
+  "stock-manager": {
+    label: "Stock Manager",
+    description: "Manage opening/closing stock, purchases, manual consumption, issues, and view ingredients & dispatch",
+    routes: [
+      "/admin/stock-management", "/admin/ingredients", "/admin/suppliers",
+      "/admin/recipes", "/admin/dispatch",
+    ],
+  },
   "company-basics": {
     label: "Company Basics",
     description: "View own company, buildings, calendar, and menus",
@@ -165,16 +175,16 @@ export default function AccessManagementPage() {
   const fetchData = useCallback(async () => {
     try {
       setLoading(true)
-      const [companiesSnap, vendorsSnap, rolesRes, routesRes, pathsRes] = await Promise.all([
-        getDocs(collection(db, "companies")),
-        getDocs(collection(db, "vendors")),
+      const [companiesList, vendorsList, rolesRes, routesRes, pathsRes] = await Promise.all([
+        phase3GetDocs<Entity>("companies"),
+        phase3GetDocs<Entity>("vendors"),
         rolesService.getAll(),
         fetch("/api/routes").then((r) => r.json()),
         accessPathsService.getAll(),
       ])
 
-      setCompanies(companiesSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Entity[])
-      setVendors(vendorsSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Entity[])
+      setCompanies(companiesList)
+      setVendors(vendorsList)
       setRoles(rolesRes)
       setAllRoutes(routesRes.routes || [])
       setExistingPaths(pathsRes)

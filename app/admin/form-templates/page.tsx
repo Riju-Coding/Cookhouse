@@ -1,8 +1,7 @@
 "use client"
 
 import React, { useState, useEffect } from "react"
-import { db } from "@/lib/firebase"
-import { collection, getDocs } from "firebase/firestore"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { complianceFormsService, type ComplianceForm } from "@/lib/firestore/complianceFormsService"
 import { complianceSubFormsService, type ComplianceSubForm } from "@/lib/firestore/complianceSubFormsService"
 import { toast } from "@/hooks/use-toast"
@@ -78,21 +77,21 @@ export default function FormTemplatesPage() {
       setLoading(true)
       let [
         formsRes,
-        companiesSnap,
-        buildingsSnap,
-        cafeteriasSnap,
-        areasSnap,
-        vendorsSnap
+        companiesRaw,
+        buildingsData,
+        cafeteriasData,
+        areasData,
+        vendorsData
       ] = await Promise.all([
         complianceFormsService.getAll(),
-        getDocs(collection(db, 'companies')),
-        getDocs(collection(db, 'buildings')),
-        getDocs(collection(db, 'cafetarias')),
-        getDocs(collection(db, 'areas')),
-        getDocs(collection(db, 'vendors')),
+        phase3GetDocs('companies'),
+        phase3GetDocs('buildings'),
+        phase3GetDocs('cafetarias'),
+        phase3GetDocs('areas'),
+        phase3GetDocs('vendors'),
       ])
 
-      let companiesData = companiesSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+      let companiesData = [...companiesRaw]
       let formsData = formsRes
 
       // --- DATA ISOLATION ---
@@ -108,10 +107,10 @@ export default function FormTemplatesPage() {
 
       setForms(formsData)
       setCompanies(companiesData)
-      setBuildings(buildingsSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setCafeterias(cafeteriasSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setAreas(areasSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setVendors(vendorsSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setBuildings(buildingsData)
+      setCafeterias(cafeteriasData)
+      setAreas(areasData)
+      setVendors(vendorsData)
     } catch (error) {
       console.error(error)
       toast({ title: "Error", description: "Failed to load data", variant: "destructive" })

@@ -1,5 +1,14 @@
-import { collection, doc, updateDoc, query, where, getDocs, Timestamp, orderBy, addDoc } from 'firebase/firestore'
+import { Timestamp } from 'firebase/firestore'
+import { bestEffortMirror, legacyIamFetch } from '@/lib/legacy-iam-client'
+import { doc, updateDoc, arrayUnion } from 'firebase/firestore'
 import { db } from '../firebase'
+import {
+  phase5AddDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+  toFirestoreTimestamp,
+} from '@/lib/legacy-phase5-client'
 
 export type DevTaskStatus = 'To Do' | 'In Progress' | 'Review' | 'Done'
 export type DevTaskPriority = 'Low' | 'Medium' | 'High' | 'Urgent'
@@ -9,10 +18,10 @@ export interface TaskTimelineEvent {
   type: 'status_change' | 'comment' | 'review';
   userId: string;
   userName: string;
-  text?: string; // For comments/reviews
+  text?: string;
   oldStatus?: DevTaskStatus;
   newStatus?: DevTaskStatus;
-  rating?: number; // 1-5 for reviews
+  rating?: number;
   createdAt: Timestamp;
 }
 
@@ -34,97 +43,108 @@ export interface SystemTask {
 
 const SYSTEM_TASKS_COLLECTION = 'system_tasks'
 
+function hydrateTask(raw: any): SystemTask {
+  const timeline = Array.isArray(raw.timeline)
+    ? raw.timeline.map((ev: any) => ({
+        ...ev,
+        createdAt: toFirestoreTimestamp(ev.createdAt),
+      }))
+    : []
+
+  return {
+    ...raw,
+    timeline,
+    createdAt: toFirestoreTimestamp(raw.createdAt),
+    updatedAt: toFirestoreTimestamp(raw.updatedAt || raw.createdAt),
+    ...(raw.dueDate ? { dueDate: toFirestoreTimestamp(raw.dueDate) } : {}),
+  } as SystemTask
+}
+
 export const taskManagerService = {
   async createTask(data: Omit<SystemTask, 'id' | 'createdAt' | 'updatedAt' | 'status' | 'timeline'>): Promise<string> {
-    const now = Timestamp.now()
-    const initialEvent: TaskTimelineEvent = {
+    const nowIso = new Date().toISOString()
+    const initialEvent = {
       id: Math.random().toString(36).substr(2, 9),
-      type: 'status_change',
+      type: 'status_change' as const,
       userId: data.creatorId,
       userName: data.creatorName,
-      newStatus: 'To Do',
-      createdAt: now
+      newStatus: 'To Do' as const,
+      createdAt: nowIso,
     }
-    const docRef = await addDoc(collection(db, SYSTEM_TASKS_COLLECTION), {
+    return phase5AddDoc(SYSTEM_TASKS_COLLECTION, {
       ...data,
       status: 'To Do',
       timeline: [initialEvent],
-      createdAt: now,
-      updatedAt: now
+      createdAt: nowIso,
+      updatedAt: nowIso,
     })
-    return docRef.id
   },
 
   async updateTaskStatus(taskId: string, status: DevTaskStatus, oldStatus: DevTaskStatus, userId: string, userName: string): Promise<void> {
-    const docRef = doc(db, SYSTEM_TASKS_COLLECTION, taskId)
-    const now = Timestamp.now()
-    
-    // We use arrayUnion in a real scenario, but since we are replacing entire objects or using custom hooks,
-    // let's fetch and update to ensure timeline ordering is easy, or just use arrayUnion
-    import('firebase/firestore').then(({ arrayUnion }) => {
-      updateDoc(docRef, {
-        status,
-        updatedAt: now,
-        timeline: arrayUnion({
-          id: Math.random().toString(36).substr(2, 9),
-          type: 'status_change',
-          userId,
-          userName,
-          oldStatus,
-          newStatus: status,
-          createdAt: now
-        })
-      })
+    const event = {
+      id: Math.random().toString(36).substr(2, 9),
+      type: 'status_change',
+      userId,
+      userName,
+      oldStatus,
+      newStatus: status,
+      createdAt: new Date().toISOString(),
+    }
+    await legacyIamFetch(`/api/v1/phase5/legacy/system-tasks/${encodeURIComponent(taskId)}/timeline`, {
+      method: 'POST',
+      body: JSON.stringify({ event, status }),
     })
+    await bestEffortMirror(() =>
+      updateDoc(doc(db, SYSTEM_TASKS_COLLECTION, taskId), {
+        status,
+        updatedAt: Timestamp.now(),
+        timeline: arrayUnion({ ...event, createdAt: Timestamp.now() }),
+      })
+    )
   },
 
   async addReviewOrComment(taskId: string, userId: string, userName: string, text: string, type: 'comment' | 'review', rating?: number): Promise<void> {
-    const docRef = doc(db, SYSTEM_TASKS_COLLECTION, taskId)
-    const now = Timestamp.now()
-    
-    import('firebase/firestore').then(({ arrayUnion }) => {
-      const eventPayload: any = {
-        id: Math.random().toString(36).substr(2, 9),
-        type,
-        userId,
-        userName,
-        text,
-        createdAt: now
-      };
-      
-      if (rating !== undefined) {
-        eventPayload.rating = rating;
-      }
+    const eventPayload: Record<string, any> = {
+      id: Math.random().toString(36).substr(2, 9),
+      type,
+      userId,
+      userName,
+      text,
+      createdAt: new Date().toISOString(),
+    }
+    if (rating !== undefined) eventPayload.rating = rating
 
-      updateDoc(docRef, {
-        updatedAt: now,
-        timeline: arrayUnion(eventPayload)
-      })
+    await legacyIamFetch(`/api/v1/phase5/legacy/system-tasks/${encodeURIComponent(taskId)}/timeline`, {
+      method: 'POST',
+      body: JSON.stringify({ event: eventPayload }),
     })
+    await bestEffortMirror(() =>
+      updateDoc(doc(db, SYSTEM_TASKS_COLLECTION, taskId), {
+        updatedAt: Timestamp.now(),
+        timeline: arrayUnion({ ...eventPayload, createdAt: Timestamp.now() }),
+      })
+    )
   },
 
   async deleteTimelineEvent(taskId: string, eventId: string): Promise<void> {
-    const docRef = doc(db, SYSTEM_TASKS_COLLECTION, taskId)
-    const { getDoc } = await import('firebase/firestore')
-    const snap = await getDoc(docRef)
-    if (!snap.exists()) return
-
-    const data = snap.data()
-    const timeline = data.timeline || []
+    const existing = await phase5GetDoc<any>(SYSTEM_TASKS_COLLECTION, taskId)
+    if (!existing) return
+    const timeline = Array.isArray(existing.timeline) ? existing.timeline : []
     const updatedTimeline = timeline.filter((e: any) => e.id !== eventId)
-
-    await updateDoc(docRef, { timeline: updatedTimeline })
+    await phase5UpdateDoc(SYSTEM_TASKS_COLLECTION, taskId, { timeline: updatedTimeline })
   },
 
   async getAllTasks(): Promise<SystemTask[]> {
-    const q = query(collection(db, SYSTEM_TASKS_COLLECTION), orderBy('createdAt', 'desc'))
-    const snap = await getDocs(q)
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as SystemTask))
+    const items = await phase5GetDocs<any>(SYSTEM_TASKS_COLLECTION, undefined, { field: 'createdAt', dir: 'desc' })
+    return items.map(hydrateTask)
   },
 
   async getTasksByAssignee(assigneeId: string): Promise<SystemTask[]> {
-    const q = query(collection(db, SYSTEM_TASKS_COLLECTION), where('assigneeId', '==', assigneeId), orderBy('createdAt', 'desc'))
-    const snap = await getDocs(q)
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as SystemTask))
-  }
+    const items = await phase5GetDocs<any>(
+      SYSTEM_TASKS_COLLECTION,
+      [{ field: 'assigneeId', operator: '==', value: assigneeId }],
+      { field: 'createdAt', dir: 'desc' }
+    )
+    return items.map(hydrateTask)
+  },
 }

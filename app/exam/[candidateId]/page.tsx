@@ -27,7 +27,19 @@ export default function ExamInterface() {
   useEffect(() => {
     async function load() {
       try {
-        const c = await techCandidatesService.getById(candidateId)
+        let c: TechCandidate | null = null
+        let r: TechRound | null = null
+
+        const pubRes = await fetch(`/api/v1/phase5/public/exam?candidateId=${encodeURIComponent(candidateId)}`)
+        if (pubRes.ok) {
+          const json = await pubRes.json()
+          c = json.candidate ?? null
+          r = json.round ?? null
+        } else {
+          c = await techCandidatesService.getById(candidateId)
+          if (c?.techRoundId) r = await techRoundsService.getById(c.techRoundId)
+        }
+
         if (!c) {
           setError("Candidate not found")
           return
@@ -37,7 +49,6 @@ export default function ExamInterface() {
           return
         }
 
-        const r = await techRoundsService.getById(c.techRoundId)
         if (!r) {
           setError("Tech round not found")
           return
@@ -45,7 +56,7 @@ export default function ExamInterface() {
 
         setCandidate(c)
         setRound(r)
-        
+
         // Mark as in-progress if it was pending
         if (c.status === "pending") {
           await techCandidatesService.update(c.id!, { status: "in_progress" })

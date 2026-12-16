@@ -1,18 +1,11 @@
-import { db } from "@/lib/firebase";
 import {
-  collection,
-  getDocs,
-  addDoc,
-  doc,
-  updateDoc,
-  deleteDoc,
-  serverTimestamp,
-  query,
-  where,
-  orderBy,
-  getDoc,
-  setDoc,
-} from "firebase/firestore";
+  phase5AddDoc,
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5SetDoc,
+  phase5UpdateDoc,
+} from "@/lib/legacy-phase5-client";
 
 export type VendorTemplateCategory =
   | "housekeeping"
@@ -60,7 +53,6 @@ export interface VendorComplianceTemplate {
 }
 
 const COLLECTION_NAME = "vendorComplianceTemplates";
-const templatesCollection = collection(db, COLLECTION_NAME);
 
 // ─── STANDARD COOKHOUSE SOP TEMPLATES (Derived from PDF) ─────────────────
 export const STANDARD_COOKHOUSE_TEMPLATES: Omit<VendorComplianceTemplate, "id" | "createdAt" | "updatedAt">[] = [
@@ -685,62 +677,37 @@ export const STANDARD_COOKHOUSE_TEMPLATES: Omit<VendorComplianceTemplate, "id" |
 
 export const vendorComplianceTemplatesService = {
   getAll: async (): Promise<VendorComplianceTemplate[]> => {
-    const q = query(templatesCollection, orderBy("sopCode"));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map((docSnap) => ({
-      id: docSnap.id,
-      ...docSnap.data(),
-    })) as VendorComplianceTemplate[];
+    return phase5GetDocs<VendorComplianceTemplate>(COLLECTION_NAME, undefined, {
+      field: "sopCode",
+      dir: "asc",
+    });
   },
 
   getActiveForVendor: async (vendorId: string): Promise<VendorComplianceTemplate[]> => {
-    // Return all active templates that apply to 'all' vendors OR to this specific vendorId
-    const snapshot = await getDocs(
-      query(templatesCollection, where("status", "==", "active"))
-    );
-    const list = snapshot.docs.map((docSnap) => ({
-      id: docSnap.id,
-      ...docSnap.data(),
-    })) as VendorComplianceTemplate[];
-
-    return list.filter(
-      (t) => t.vendorId === "all" || t.vendorId === vendorId
-    );
+    const list = await phase5GetDocs<VendorComplianceTemplate>(COLLECTION_NAME, [
+      { field: "status", operator: "==", value: "active" },
+    ]);
+    return list.filter((t) => t.vendorId === "all" || t.vendorId === vendorId);
   },
 
   getById: async (id: string): Promise<VendorComplianceTemplate | null> => {
-    const docRef = doc(db, COLLECTION_NAME, id);
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as VendorComplianceTemplate;
-    }
-    return null;
+    return phase5GetDoc<VendorComplianceTemplate>(COLLECTION_NAME, id);
   },
 
   add: async (data: Omit<VendorComplianceTemplate, "id" | "createdAt" | "updatedAt">) => {
-    const payload = {
+    return phase5AddDoc(COLLECTION_NAME, {
       ...data,
       assignedRole: data.assignedRole || "KEY_ACOUNT_MANAGER",
       status: data.status || "active",
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    const res = await addDoc(templatesCollection, payload);
-    return res.id;
+    });
   },
 
   update: async (id: string, data: Partial<Omit<VendorComplianceTemplate, "id">>) => {
-    const docRef = doc(db, COLLECTION_NAME, id);
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    };
-    return await updateDoc(docRef, payload);
+    await phase5UpdateDoc(COLLECTION_NAME, id, data as Record<string, any>);
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, COLLECTION_NAME, id);
-    return await deleteDoc(docRef);
+    await phase5DeleteDoc(COLLECTION_NAME, id);
   },
 
   /**
@@ -752,17 +719,11 @@ export const vendorComplianceTemplatesService = {
     let existing = 0;
 
     for (const tpl of STANDARD_COOKHOUSE_TEMPLATES) {
-      // Use deterministic doc ID for clean idempotency
       const docId = `tpl_${tpl.docNo.replace(/[^a-zA-Z0-9]/g, "_").toLowerCase()}`;
-      const docRef = doc(db, COLLECTION_NAME, docId);
-      const docSnap = await getDoc(docRef);
+      const existingDoc = await phase5GetDoc<VendorComplianceTemplate>(COLLECTION_NAME, docId);
 
-      if (!docSnap.exists()) {
-        await setDoc(docRef, {
-          ...tpl,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      if (!existingDoc) {
+        await phase5SetDoc(COLLECTION_NAME, docId, tpl as Record<string, any>, { merge: false });
         created++;
       } else {
         existing++;

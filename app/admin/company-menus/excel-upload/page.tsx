@@ -3,16 +3,7 @@
 import React, { useState, useEffect, useMemo } from "react"
 import Link from "next/link"
 import * as XLSX from "xlsx"
-import {
-  collection,
-  getDocs,
-  addDoc,
-  updateDoc,
-  doc,
-  writeBatch,
-  serverTimestamp,
-} from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3BatchCommit, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import {
   companiesService,
   buildingsService,
@@ -205,9 +196,8 @@ export default function ExcelCompanyMenuUploadPage() {
   const loadCompanyMenusForReverse = async () => {
     try {
       setLoadingCompanyMenus(true)
-      const snap = await getDocs(collection(db, "companyMenus"))
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }) as CompanyMenuDoc)
+      const docs = await phase3GetDocs<CompanyMenuDoc>("companyMenus")
+      const list = docs
         .filter((m) => !m.status || m.status === "active")
         .sort((a, b) => (b.startDate || "").localeCompare(a.startDate || ""))
       setAllCompanyMenus(list)
@@ -376,9 +366,8 @@ export default function ExcelCompanyMenuUploadPage() {
       setPreviewMeta(data.meta || null)
 
       // Check if existing companyMenu exists for this building & date range
-      const snap = await getDocs(collection(db, "companyMenus"))
-      const existing = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }) as CompanyMenuDoc)
+      const docs = await phase3GetDocs<CompanyMenuDoc>("companyMenus")
+      const existing = docs
         .find(
           (m) =>
             m.companyId === selectedCompanyId &&
@@ -455,13 +444,14 @@ export default function ExcelCompanyMenuUploadPage() {
       const createdMap = new Map<string, string>()
 
       if (uniqueNewNames.length > 0) {
-        for (let i = 0; i < uniqueNewNames.length; i += 200) {
-          const chunk = uniqueNewNames.slice(i, i + 200)
-          const batch = writeBatch(db)
-          chunk.forEach((name) => {
-            const newRef = doc(collection(db, "menuItems"))
-            createdMap.set(name.toUpperCase(), newRef.id)
-            batch.set(newRef, {
+        const ops = uniqueNewNames.map((name, idx) => {
+          const newId = `mi_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 7)}`
+          createdMap.set(name.toUpperCase(), newId)
+          return {
+            op: "set" as const,
+            collection: "menuItems",
+            id: newId,
+            data: {
               name,
               category: "",
               description: "Auto-created during Excel Company Menu Upload",
@@ -472,12 +462,10 @@ export default function ExcelCompanyMenuUploadPage() {
               spiceLevel: "medium",
               availability: "always",
               status: "active",
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            })
-          })
-          await batch.commit()
-        }
+            },
+          }
+        })
+        await phase3BatchCommit(ops)
         clearCacheKey("menuItems")
       }
 
@@ -517,18 +505,17 @@ export default function ExcelCompanyMenuUploadPage() {
       const finalEnd = allDates[allDates.length - 1] || previewDates[previewDates.length - 1]
 
       if (mergeExistingMode === "merge" && existingMatchingMenu?.id) {
-        await updateDoc(doc(db, "companyMenus", existingMatchingMenu.id), {
+        await phase3UpdateDoc("companyMenus", existingMatchingMenu.id, {
           startDate: finalStart,
           endDate: finalEnd,
           menuData: builtMenuData,
-          updatedAt: serverTimestamp(),
         })
         toast({
           title: "Company Menu Merged & Updated!",
           description: `Updated "${compObj?.name} - ${bldObj?.name}" (${finalStart} to ${finalEnd}). ${uniqueNewNames.length} new menu item(s) added.`,
         })
       } else {
-        await addDoc(collection(db, "companyMenus"), {
+        await phase3AddDoc("companyMenus", {
           companyId: selectedCompanyId,
           companyName: compObj?.name || "",
           buildingId: selectedBuildingId,
@@ -539,8 +526,6 @@ export default function ExcelCompanyMenuUploadPage() {
           combinedMenuId: `excel_${selectedCompanyId}_${finalStart}_${finalEnd}`,
           sourceType: "excel_ai_upload",
           menuData: builtMenuData,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
         })
         toast({
           title: "Company Menu Uploaded Successfully!",
@@ -695,26 +680,24 @@ export default function ExcelCompanyMenuUploadPage() {
       const startDate = revDates[0]
       const endDate = revDates[revDates.length - 1]
 
-      const newCombinedRef = await addDoc(collection(db, "combinedMenus"), {
+      const newCombinedId = await phase3AddDoc("combinedMenus", {
         startDate,
         endDate,
         status: "active",
         sourceType: "reverse_engineered_from_company_menus",
         sourceCompanyMenuIds: selectedMenus.map((m) => m.id),
         menuData: revCombinedMenuData,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       })
 
       // Link all contributing companyMenus to this new combinedMenuId
-      const batch = writeBatch(db)
-      selectedMenus.forEach((m) => {
-        batch.update(doc(db, "companyMenus", m.id), {
-          combinedMenuId: newCombinedRef.id,
-          updatedAt: serverTimestamp(),
-        })
-      })
-      await batch.commit()
+      await phase3BatchCommit(
+        selectedMenus.map((m) => ({
+          op: "update" as const,
+          collection: "companyMenus",
+          id: m.id,
+          data: { combinedMenuId: newCombinedId },
+        }))
+      )
 
       clearCacheKey("companyMenus-")
       setRevPreviewOpen(false)

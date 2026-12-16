@@ -1,15 +1,4 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  orderBy
-} from "firebase/firestore"
+import { phase4AddDoc, phase4DeleteDoc, phase4GetDocs, phase4UpdateDoc } from "@/lib/legacy-phase4-client"
 
 export interface GlobalShift {
   id: string;
@@ -20,38 +9,21 @@ export interface GlobalShift {
   updatedAt?: any;
 }
 
-const globalShiftsCollection = collection(db, 'global_shifts')
-
 export const globalShiftsService = {
   getAll: async (): Promise<GlobalShift[]> => {
-    const q = query(globalShiftsCollection, orderBy("name"));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as GlobalShift));
+    return phase4GetDocs<GlobalShift>("global_shifts", undefined, { field: "name", dir: "asc" });
   },
 
   add: async (data: Omit<GlobalShift, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
-      ...data,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    return await addDoc(globalShiftsCollection, payload);
+    const id = await phase4AddDoc("global_shifts", data as Record<string, any>);
+    return { id };
   },
 
   update: async (id: string, data: Partial<Omit<GlobalShift, 'id'>>) => {
-    const docRef = doc(db, 'global_shifts', id);
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    };
-    return await updateDoc(docRef, payload);
+    await phase4UpdateDoc("global_shifts", id, data as Record<string, any>);
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, 'global_shifts', id);
-    return await deleteDoc(docRef);
+    await phase4DeleteDoc("global_shifts", id);
   },
 }

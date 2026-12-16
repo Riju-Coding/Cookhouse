@@ -2,8 +2,8 @@
 
 import React, { useState, useEffect } from "react"
 import { useRouter } from "next/navigation"
-import { db } from "@/lib/firebase"
-import { collection, getDocs } from "firebase/firestore"
+import { legacyIamFetch } from "@/lib/legacy-iam-client"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { complianceTemplatesService, type ComplianceTemplate, type ComplianceTemplateType, type ComplianceFrequency, type VehicleCheckField } from "@/lib/firestore/complianceTemplatesService"
 import { complianceTemplateFieldsService, type ComplianceTemplateField, type TemplateFieldType } from "@/lib/firestore/complianceTemplateFieldsService"
 import { structureAssignmentsService } from "@/lib/services"
@@ -247,24 +247,24 @@ export function ComplianceBuilder({
 
   const fetchLookups = async () => {
     try {
-      const [v, c, b, caf, a, r, s, ss] = await Promise.all([
-        getDocs(collection(db, 'vendors')),
-        getDocs(collection(db, 'companies')),
-        getDocs(collection(db, 'buildings')),
-        getDocs(collection(db, 'cafetarias')),
-        getDocs(collection(db, 'areas')),
-        getDocs(collection(db, 'roles')),
-        getDocs(collection(db, 'services')),
-        getDocs(collection(db, 'subServices'))
+      const [v, c, b, caf, a, rolesRes, svcRes, subSvcRes] = await Promise.all([
+        phase3GetDocs('vendors'),
+        phase3GetDocs('companies'),
+        phase3GetDocs('buildings'),
+        phase3GetDocs('cafetarias'),
+        phase3GetDocs('areas'),
+        legacyIamFetch<{ roles: any[] }>('/api/v1/iam/legacy/roles').catch(() => ({ roles: [] })),
+        legacyIamFetch<{ items: any[] }>('/api/v1/erp/legacy/catalog/services').catch(() => ({ items: [] })),
+        legacyIamFetch<{ items: any[] }>('/api/v1/erp/legacy/catalog/subServices').catch(() => ({ items: [] })),
       ])
-      setVendors(v.docs.map(d => ({ id: d.id, ...d.data() })))
-      setCompanies(c.docs.map(d => ({ id: d.id, ...d.data() })))
-      setBuildings(b.docs.map(d => ({ id: d.id, ...d.data() })))
-      setCafeterias(caf.docs.map(d => ({ id: d.id, ...d.data() })))
-      setAreas(a.docs.map(d => ({ id: d.id, ...d.data() })))
-      setRoles(r.docs.map(d => ({ id: d.id, ...d.data() })))
-      setServices(s.docs.map(d => ({ id: d.id, ...d.data() })))
-      setSubServices(ss.docs.map(d => ({ id: d.id, ...d.data() })))
+      setVendors(v)
+      setCompanies(c)
+      setBuildings(b)
+      setCafeterias(caf)
+      setAreas(a)
+      setRoles(rolesRes?.roles || [])
+      setServices(svcRes?.items || [])
+      setSubServices(subSvcRes?.items || [])
     } catch (e) {
       console.error(e)
     }

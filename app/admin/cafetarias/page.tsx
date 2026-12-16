@@ -1,8 +1,7 @@
     "use client"
 
 import React, { useState, useEffect, useMemo } from "react"
-import { db } from "@/lib/firebase"
-import { collection, getDocs } from "firebase/firestore"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { cafeteriasService, type Cafeteria } from "@/lib/firestore/cafeteriasService"
 import { toast } from "@/hooks/use-toast"
 
@@ -52,17 +51,17 @@ export default function CafeteriaManagementPage() {
       setLoading(true)
       
       // Fetch Cafeterias and all related collections in parallel for performance
-      const [cafeteriasRes, companiesSnap, buildingsSnap, vendorsSnap] = await Promise.all([
+      const [cafeteriasRes, companiesList, buildingsList, vendorsList] = await Promise.all([
         cafeteriasService.getAll(),
-        getDocs(collection(db, 'companies')),
-        getDocs(collection(db, 'buildings')),
-        getDocs(collection(db, 'vendors'))
+        phase3GetDocs<any>('companies'),
+        phase3GetDocs<any>('buildings'),
+        phase3GetDocs<any>('vendors')
       ])
 
       setData(cafeteriasRes)
-      setCompanies(companiesSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setBuildings(buildingsSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setVendors(vendorsSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setCompanies(companiesList)
+      setBuildings(buildingsList)
+      setVendors(vendorsList)
       
     } catch (error) {
       console.error(error)

@@ -42,8 +42,7 @@ import { useEntityScope } from "@/hooks/use-entity-scope"
 import { approvalRequestsService } from "@/lib/firestore/approvalRequestsService"
 import { useAuth } from "@/hooks/use-auth"
 
-import { addDoc, updateDoc, doc, collection, getDocs, query, where } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 
 const daysOfWeek = [
   { key: "monday", label: "Mon", fullName: "Monday" },
@@ -345,10 +344,10 @@ export default function StructureAssignmentPage() {
         toast({ title: "Request Submitted", description: "Changes sent to vendor for approval." });
       } else if (isSuperAdmin || hasPermission('CAN_DIRECT_EDIT')) {
         if (existingStructure?.id) {
-          await updateDoc(doc(db, "structureAssignments", existingStructure.id), structureData)
+          await phase3UpdateDoc("structureAssignments", existingStructure.id, structureData)
           toast({ title: "Success", description: "Structure updated successfully!" })
         } else {
-          await addDoc(collection(db, "structureAssignments"), { ...structureData, createdAt: new Date() })
+          await phase3AddDoc("structureAssignments", structureData)
           toast({ title: "Success", description: "Structure saved successfully!" })
         }
         await loadExistingStructure()
@@ -374,12 +373,10 @@ export default function StructureAssignmentPage() {
       await Promise.all(selectedTargetBuildings.map(async (targetBuildingId) => {
         const targetBuildingData = buildings.find((b) => b.id === targetBuildingId)
         
-        const q = query(
-          collection(db, "structureAssignments"),
-          where("buildingId", "==", targetBuildingId),
-          where("status", "==", "active")
-        )
-        const querySnapshot = await getDocs(q)
+        const queryDocs = await phase3GetDocs<any>("structureAssignments", [
+          { field: "buildingId", operator: "==", value: targetBuildingId },
+          { field: "status", operator: "==", value: "active" },
+        ])
         
         const structureData = {
           companyId: selectedCompany,
@@ -388,14 +385,13 @@ export default function StructureAssignmentPage() {
           buildingName: targetBuildingData?.name,
           weekStructure: structureToSave,
           status: "active",
-          updatedAt: new Date()
         }
 
-        if (!querySnapshot.empty) {
-          const existingDocId = querySnapshot.docs[0].id
-          return updateDoc(doc(db, "structureAssignments", existingDocId), structureData)
+        if (queryDocs.length > 0) {
+          const existingDocId = queryDocs[0].id
+          return phase3UpdateDoc("structureAssignments", existingDocId, structureData)
         } else {
-          return addDoc(collection(db, "structureAssignments"), { ...structureData, createdAt: new Date() })
+          return phase3AddDoc("structureAssignments", structureData)
         }
       }))
 

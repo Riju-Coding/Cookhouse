@@ -1,15 +1,4 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  orderBy
-} from "firebase/firestore"
+import { phase3AddDoc, phase3DeleteDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 
 export interface Cafeteria {
   id: string;
@@ -40,40 +29,24 @@ export interface Cafeteria {
   updatedAt?: any;
 }
 
-const cafeteriasCollection = collection(db, 'cafetarias') // Spelled as requested
-
 export const cafeteriasService = {
   getAll: async (): Promise<Cafeteria[]> => {
-    // Ordering by name by default
-    const q = query(cafeteriasCollection, orderBy("name"));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Cafeteria));
+    return phase3GetDocs<Cafeteria>("cafetarias", undefined, { field: "name", dir: "asc" });
   },
 
   add: async (data: Omit<Cafeteria, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
+    const id = await phase3AddDoc("cafetarias", {
       ...data,
       status: data.status || 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    return await addDoc(cafeteriasCollection, payload);
+    });
+    return { id } as any;
   },
 
   update: async (id: string, data: Partial<Omit<Cafeteria, 'id'>>) => {
-    const docRef = doc(db, 'cafetarias', id);
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    };
-    return await updateDoc(docRef, payload);
+    return phase3UpdateDoc("cafetarias", id, data);
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, 'cafetarias', id);
-    return await deleteDoc(docRef);
+    return phase3DeleteDoc("cafetarias", id);
   },
 }

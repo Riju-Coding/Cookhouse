@@ -1,5 +1,5 @@
-import { collection, doc, addDoc, getDocs, deleteDoc, updateDoc, Timestamp, query, orderBy, getDoc } from 'firebase/firestore'
-import { db } from '../firebase'
+import { type Timestamp } from 'firebase/firestore'
+import { phase3AddDoc, phase3DeleteDoc, phase3GetDoc, phase3GetDocs, phase3UpdateDoc } from '../legacy-phase3-client'
 
 export interface QRLinkCustomization {
   headerText?: string;
@@ -50,37 +50,24 @@ export interface QRLink {
   customization?: QRLinkCustomization
 }
 
-const QR_LINKS_COLLECTION = 'qr_links'
-
 export const qrLinksService = {
   async create(data: Omit<QRLink, 'id' | 'createdAt'>): Promise<string> {
-    const docRef = await addDoc(collection(db, QR_LINKS_COLLECTION), {
-      ...data,
-      createdAt: Timestamp.now()
-    })
-    return docRef.id
+    return phase3AddDoc('qr_links', data)
   },
 
   async getAll(): Promise<QRLink[]> {
-    const q = query(collection(db, QR_LINKS_COLLECTION), orderBy('createdAt', 'desc'))
-    const snap = await getDocs(q)
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as QRLink))
+    return phase3GetDocs<QRLink>('qr_links', undefined, { field: 'createdAt', dir: 'desc' })
   },
 
   async getById(id: string): Promise<QRLink | null> {
-    const docRef = doc(db, QR_LINKS_COLLECTION, id)
-    const snap = await getDoc(docRef)
-    if (snap.exists()) {
-      return { id: snap.id, ...snap.data() } as QRLink
-    }
-    return null
+    return phase3GetDoc<QRLink>('qr_links', id)
   },
 
   async update(id: string, data: Partial<QRLink>): Promise<void> {
-    await updateDoc(doc(db, QR_LINKS_COLLECTION, id), data)
+    return phase3UpdateDoc('qr_links', id, data)
   },
 
   async delete(id: string): Promise<void> {
-    await deleteDoc(doc(db, QR_LINKS_COLLECTION, id))
+    return phase3DeleteDoc('qr_links', id)
   }
 }

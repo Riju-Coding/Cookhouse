@@ -1,5 +1,7 @@
 import { getDocs, collection, query, where } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { legacyIamFetch } from "@/lib/legacy-iam-client"
+import { phase3GetDoc, phase3GetDocs, phase3SetDoc, type Phase3Filter } from "@/lib/legacy-phase3-client"
 import type { Service, MealPlan, SubMealPlan, MenuItem, MenuUpdation, MenuPlanningRule } from "@/lib/types"
 
 export interface Company {
@@ -23,9 +25,9 @@ interface StructureAssignment {
   buildingId: string
   weekStructure: {
     [day: string]: Array<{
-      subServices: any ;
-      serviceId: string 
-}>
+      subServices: any
+      serviceId: string
+    }>
   }
   status?: string
 }
@@ -43,7 +45,13 @@ export interface MealPlanStructureAssignment {
       subServices: Array<{
         mealPlans: Array<{
           mealPlanId: string
-          subMealPlans: Array<{ subMealPlanId: string; subMealPlanName?: string; maxFrequency?: number; preQtyPiece?: number; preQtyKg?: number }>
+          subMealPlans: Array<{
+            subMealPlanId: string
+            subMealPlanName?: string
+            maxFrequency?: number
+            preQtyPiece?: number
+            preQtyKg?: number
+          }>
         }>
       }>
     }>
@@ -76,25 +84,48 @@ function setCache(key: string, data: any): void {
   cache.set(key, { data, timestamp: Date.now() })
 }
 
-// Batch fetching utility with better error handling
+// Batch fetching utility with Cloud SQL routing + Firestore fallback
 async function batchFetch<T>(collectionName: string, filters?: Array<{ field: string; value: any }>): Promise<T[]> {
   const cacheKey = `${collectionName}-${JSON.stringify(filters || {})}`
   const cached = getCached<T[]>(cacheKey)
   if (cached) return cached
 
   try {
-    let q = collection(db, collectionName)
-
-    if (filters && filters.length > 0) {
-      const constraints = filters.map((f) => where(f.field, "==", f.value))
-      q = query(q as any, ...constraints) as any
+    let data: T[] | null = null
+    if (typeof window !== "undefined") {
+      if (collectionName === "services" || collectionName === "subServices") {
+        try {
+          const res = await legacyIamFetch<{ items: T[] }>(`/api/v1/erp/legacy/catalog/${collectionName}`)
+          let items = Array.isArray(res?.items) ? res.items : []
+          if (filters?.length) {
+            items = items.filter((it: any) => filters.every((f) => it?.[f.field] === f.value))
+          }
+          data = items
+        } catch {
+          data = null
+        }
+      } else {
+        const p3Filters: Phase3Filter[] | undefined = filters?.map((f) => ({
+          field: f.field,
+          operator: "==",
+          value: f.value,
+        }))
+        data = await phase3GetDocs<any>(collectionName, p3Filters)
+      }
     }
 
-    const snapshot = await getDocs(q as any)
-    const data = snapshot.docs.map((doc) => ({
-      id: doc.id,
-      ...(doc.data() as any),
-    })) as T[]
+    if (!data) {
+      let q = collection(db, collectionName)
+      if (filters && filters.length > 0) {
+        const constraints = filters.map((f) => where(f.field, "==", f.value))
+        q = query(q as any, ...constraints) as any
+      }
+      const snapshot = await getDocs(q as any)
+      data = snapshot.docs.map((doc) => ({
+        id: doc.id,
+        ...(doc.data() as any),
+      })) as T[]
+    }
 
     setCache(cacheKey, data)
     return data
@@ -243,8 +274,7 @@ export function clearServiceCache(): void {
 
 // Utility to clear specific cache key
 export function clearCacheKey(key: string): void {
-  // If key ends with '-', clear all keys that start with that pattern
-  if (key.endsWith('-')) {
+  if (key.endsWith("-")) {
     for (const k of cache.keys()) {
       if (k.startsWith(key)) {
         cache.delete(k)
@@ -301,25 +331,17 @@ export const updationService = {
   },
 }
 
-import { doc, getDoc, setDoc, updateDoc, serverTimestamp } from "firebase/firestore"
-
 export const menuPlanningRulesService = {
   // Get the base rule (no companyId) for a service/subService
   async getBaseRule(serviceId: string, subServiceId: string): Promise<MenuPlanningRule | null> {
     const docId = `rule_${serviceId}_${subServiceId}_base`
-    const docRef = doc(db, "menuPlanningRules", docId)
-    const snap = await getDoc(docRef)
-    if (snap.exists()) return { id: snap.id, ...snap.data() } as MenuPlanningRule
-    return null
+    return phase3GetDoc<MenuPlanningRule>("menuPlanningRules", docId)
   },
 
   // Get the company override rule for a service/subService
   async getCompanyRule(serviceId: string, subServiceId: string, companyId: string): Promise<MenuPlanningRule | null> {
     const docId = `rule_${serviceId}_${subServiceId}_${companyId}`
-    const docRef = doc(db, "menuPlanningRules", docId)
-    const snap = await getDoc(docRef)
-    if (snap.exists()) return { id: snap.id, ...snap.data() } as MenuPlanningRule
-    return null
+    return phase3GetDoc<MenuPlanningRule>("menuPlanningRules", docId)
   },
 
   // Save or update a rule (creates new if doesn't exist)
@@ -327,20 +349,13 @@ export const menuPlanningRulesService = {
     const docId = rule.companyId
       ? `rule_${rule.serviceId}_${rule.subServiceId}_${rule.companyId}`
       : `rule_${rule.serviceId}_${rule.subServiceId}_base`
-      
-    const docRef = doc(db, "menuPlanningRules", docId)
-    const snap = await getDoc(docRef)
-    
-    const cleanedRule = { ...rule }
+
+    const cleanedRule: Record<string, any> = { ...rule }
     if (cleanedRule.companyId === undefined) {
       delete cleanedRule.companyId
     }
-    
-    if (snap.exists()) {
-      await updateDoc(docRef, { ...cleanedRule, updatedAt: serverTimestamp() })
-    } else {
-      await setDoc(docRef, { ...cleanedRule, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
-    }
+
+    await phase3SetDoc("menuPlanningRules", docId, cleanedRule, { merge: true })
   },
 
   // Helper function to get merged rules (Company rules override Base rules where they exist)
@@ -362,7 +377,7 @@ export const menuPlanningRulesService = {
         const bDay = mergedDayRules[dayKey]
         mergedDayRules[dayKey] = {
           globalDayRule: cDay.globalDayRule !== undefined ? cDay.globalDayRule : bDay.globalDayRule,
-          cellRules: { ...bDay.cellRules, ...cDay.cellRules }
+          cellRules: { ...bDay.cellRules, ...cDay.cellRules },
         }
       }
     }
@@ -371,9 +386,9 @@ export const menuPlanningRulesService = {
       serviceId,
       subServiceId,
       companyId,
-      dayRules: mergedDayRules
+      dayRules: mergedDayRules,
     }
-  }
+  },
 }
 
 export * from "./firestore/techRoundsService"

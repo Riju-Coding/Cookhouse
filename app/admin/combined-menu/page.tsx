@@ -29,20 +29,7 @@ import Link from "next/link"
 import { toast } from "@/components/ui/use-toast"
 import type { Service, MealPlan, SubMealPlan, MenuItem, SubService } from "@/lib/types"
 
-import {
-  getDocs,
-  collection,
-  addDoc,
-  doc,
-  writeBatch,
-  serverTimestamp,
-  query,
-  where,
-  orderBy,
-  updateDoc,
-  getDoc,
-} from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3BatchCommit, phase3GetDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import {
   servicesService,
   mealPlansService,
@@ -87,116 +74,87 @@ interface CombinedMenuData {
 
 const menuItemsService = {
   async getAll(): Promise<MenuItem[]> {
-    const snapshot = await getDocs(collection(db, "menuItems"))
-    return snapshot.docs.map(
-      (doc) =>
-        ({
-          id: doc.id,
-          ...doc.data(),
-        }) as MenuItem,
-    )
+    return phase3GetDocs<MenuItem>("menuItems")
   },
   async addDescriptions(itemId: string, descriptions: string[]) {
-    const itemRef = doc(db, "menuItems", itemId)
-    await updateDoc(itemRef, { descriptions: descriptions || [] })
+    await phase3UpdateDoc("menuItems", itemId, { descriptions: descriptions || [] })
   },
   async getDescriptions(itemId: string): Promise<string[]> {
-    const docSnap = await getDoc(doc(db, "menuItems", itemId))
-    return docSnap.data()?.descriptions || []
+    const item = await phase3GetDoc<any>("menuItems", itemId)
+    return item?.descriptions || []
   },
   async setSelectedDescription(itemId: string, selectedDescription: string) {
-    const itemRef = doc(db, "menuItems", itemId)
-    await updateDoc(itemRef, { selectedDescription })
+    await phase3UpdateDoc("menuItems", itemId, { selectedDescription })
   },
   async getSelectedDescription(itemId: string): Promise<string> {
-    const docSnap = await getDoc(doc(db, "menuItems", itemId))
-    return docSnap.data()?.selectedDescription || ""
+    const item = await phase3GetDoc<any>("menuItems", itemId)
+    return item?.selectedDescription || ""
   },
 }
 
 const repetitionLogsService = {
   async add(data: any) {
-    const docRef = await addDoc(collection(db, "repetitionLogs"), {
-      ...data,
-      createdAt: serverTimestamp(),
-    })
-    return { id: docRef.id }
+    const id = await phase3AddDoc("repetitionLogs", data)
+    return { id }
   },
   async getByDateRange(startDate: string, endDate: string, companyId: string) {
-    const q = query(
-      collection(db, "repetitionLogs"),
-      where("menuStartDate", "==", startDate),
-      where("menuEndDate", "==", endDate),
-      where("companyId", "==", companyId),
-      orderBy("createdAt", "desc"),
+    return phase3GetDocs(
+      "repetitionLogs",
+      [
+        { field: "menuStartDate", operator: "==", value: startDate },
+        { field: "menuEndDate", operator: "==", value: endDate },
+        { field: "companyId", operator: "==", value: companyId },
+      ],
+      { field: "createdAt", dir: "desc" },
     )
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }))
   },
   async deleteAll(logIds: string[]) {
-    const batch = writeBatch(db)
-    logIds.forEach((id) => {
-      const ref = doc(db, "repetitionLogs", id)
-      batch.delete(ref)
-    })
-    await batch.commit()
+    await phase3BatchCommit(
+      logIds.map((id) => ({ op: "delete" as const, collection: "repetitionLogs", id })),
+    )
   },
 }
 
 const combinedMenusService = {
   async add(data: any) {
-    const docRef = await addDoc(collection(db, "combinedMenus"), {
-      ...data,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-    return { id: docRef.id }
+    const id = await phase3AddDoc("combinedMenus", data)
+    return { id }
   },
   async checkDuplicate(startDate: string, endDate: string): Promise<string | null> {
-    const q = query(
-      collection(db, "combinedMenus"),
-      where("startDate", "==", startDate),
-      where("endDate", "==", endDate)
-    )
-    const snapshot = await getDocs(q)
-    const duplicate = snapshot.docs.find((doc) => {
-      const data = doc.data()
-      return data.status !== "archived"
-    })
+    const list = await phase3GetDocs<any>("combinedMenus", [
+      { field: "startDate", operator: "==", value: startDate },
+      { field: "endDate", operator: "==", value: endDate },
+    ])
+    const duplicate = list.find((data) => data.status !== "archived")
     return duplicate ? duplicate.id : null
   },
   async getDraft(startDate: string, endDate: string, companyId: string): Promise<any | null> {
-    const q = query(
-      collection(db, "combinedMenus"),
-      where("startDate", "==", startDate),
-      where("endDate", "==", endDate),
-      where("status", "==", "draft"),
-      where("companyId", "==", companyId),
-    )
-    const snapshot = await getDocs(q)
-    if (snapshot.docs.length > 0) {
-      const data = snapshot.docs[0].data()
-      return data.menuData || data
+    const list = await phase3GetDocs<any>("combinedMenus", [
+      { field: "startDate", operator: "==", value: startDate },
+      { field: "endDate", operator: "==", value: endDate },
+      { field: "status", operator: "==", value: "draft" },
+      { field: "companyId", operator: "==", value: companyId },
+    ])
+    if (list.length > 0) {
+      return list[0].menuData || list[0]
     }
     return null
   },
   async getDraftByDateRange(startDate: string, endDate: string, companyId: string): Promise<any | null> {
-    const q = query(
-      collection(db, "combinedMenus"),
-      where("startDate", "==", startDate),
-      where("endDate", "==", endDate),
-      where("status", "==", "draft"),
-      where("companyId", "==", companyId),
-    )
-    const snapshot = await getDocs(q)
+    const list = await phase3GetDocs<any>("combinedMenus", [
+      { field: "startDate", operator: "==", value: startDate },
+      { field: "endDate", operator: "==", value: endDate },
+      { field: "status", operator: "==", value: "draft" },
+      { field: "companyId", operator: "==", value: companyId },
+    ])
 
-    if (!snapshot.empty) {
-      const sortedDocs = snapshot.docs.sort((a, b) => {
-        const timeA = a.data().updatedAt?.toMillis?.() || 0
-        const timeB = b.data().updatedAt?.toMillis?.() || 0
+    if (list.length > 0) {
+      const sortedDocs = list.sort((a, b) => {
+        const timeA = a.updatedAt?.toMillis?.() || (a.updatedAt ? new Date(a.updatedAt).getTime() : 0)
+        const timeB = b.updatedAt?.toMillis?.() || (b.updatedAt ? new Date(b.updatedAt).getTime() : 0)
         return timeB - timeA
       })
-      return { id: sortedDocs[0].id, ...sortedDocs[0].data() }
+      return sortedDocs[0]
     }
     return null
   },
@@ -204,11 +162,7 @@ const combinedMenusService = {
 
 const companyMenusService = {
   async add(data: any) {
-    await addDoc(collection(db, "companyMenus"), {
-      ...data,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
+    await phase3AddDoc("companyMenus", data)
   },
 }
 
@@ -1965,8 +1919,7 @@ export default function CombinedMenuCreationPage() {
     const map: Record<string, any> = {}
     currentDates.forEach((cd) => (map[cd] = {}))
     try {
-      const snapshot = await getDocs(collection(db, "companyMenus"))
-      const docs = snapshot.docs.map((s) => ({ id: s.id, ...s.data() }))
+      const docs = await phase3GetDocs<any>("companyMenus")
       for (const docData of docs) {
         const menuData = (docData as any).menuData || {}
         for (const currentDate of currentDates) {
@@ -2102,7 +2055,7 @@ export default function CombinedMenuCreationPage() {
         menuData: preparedMenuData,
         status: "draft",
         companyId: userCompanyId,
-        updatedAt: serverTimestamp(),
+        updatedAt: new Date().toISOString(),
       }
 
       // Check if any menu already exists for this date range
@@ -2110,8 +2063,7 @@ export default function CombinedMenuCreationPage() {
 
       if (existingMenuId) {
         // Update existing menu
-        const menuRef = doc(db, "combinedMenus", existingMenuId)
-        await updateDoc(menuRef, draftData)
+        await phase3UpdateDoc("combinedMenus", existingMenuId, draftData)
         setCurrentMenuId(existingMenuId)
         toast({ title: "Success", description: "Draft updated successfully" })
       } else {
@@ -2810,14 +2762,13 @@ export default function CombinedMenuCreationPage() {
 
   const handleCreateItem = useCallback(async (name: string, category: string) => {
     try {
-      const docRef = await addDoc(collection(db, "menuItems"), {
+      const createdId = await phase3AddDoc("menuItems", {
         name,
         category: category || null,
         status: "active",
         order: 999,
-        createdAt: new Date(),
       })
-      const newItem: MenuItem = { id: docRef.id, name, category: category || undefined, status: "active", order: 999 }
+      const newItem: MenuItem = { id: createdId, name, category: category || undefined, status: "active", order: 999 }
       setMenuItems((prev) => [...prev, newItem])
       toast({ title: "Success", description: `Menu item "${name}" created successfully` })
       return newItem
@@ -2875,8 +2826,7 @@ export default function CombinedMenuCreationPage() {
       let savedMenuId = ""
 
       if (existingMenuId) {
-        const menuRef = doc(db, "combinedMenus", existingMenuId)
-        await updateDoc(menuRef, { ...combinedMenuData, updatedAt: serverTimestamp() })
+        await phase3UpdateDoc("combinedMenus", existingMenuId, combinedMenuData)
         savedMenuId = existingMenuId
       } else {
         const savedMenu = await combinedMenusService.add(combinedMenuData)

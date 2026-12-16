@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword } from "firebase/auth"
 import { collection, query, where, getDocs, addDoc, serverTimestamp } from "firebase/firestore"
 import { auth, db } from "@/lib/firebase"
+import { checkLegacyAccount, completeLegacyFirebaseRegistration, syncFirebaseSessionToSql } from "@/lib/legacy-iam-client"
 
 // UI Components
 import { Button } from "@/components/ui/button"
@@ -41,34 +42,26 @@ export default function CompanyLoginPage() {
     setLoading(true)
 
     try {
-      // Check if this email exists in users collection with userType company_user
-      const usersQuery = query(
-        collection(db, "users"),
-        where("email", "==", email)
-      )
-      const userSnap = await getDocs(usersQuery)
-
-      if (userSnap.empty) {
+      const acct = await checkLegacyAccount(email)
+      if (!acct.exists) {
         setError("No company account found with this email. Please register first.")
         setLoading(false)
         return
       }
-
-      const userData = userSnap.docs[0].data()
-
-      if (userData.userType !== "company_user") {
+      if (acct.userType !== "company_user") {
         setError("This account is not a company login. Please use the correct login page.")
         setLoading(false)
         return
       }
-
-      if (userData.status === "inactive") {
+      if (acct.status === "inactive") {
         setError("Account is disabled. Contact your administrator.")
         setLoading(false)
         return
       }
 
-      await signInWithEmailAndPassword(auth, email, password)
+      const cred = await signInWithEmailAndPassword(auth, email, password)
+      const idToken = await cred.user.getIdToken()
+      await syncFirebaseSessionToSql(idToken)
       router.push("/admin")
     } catch (error: any) {
       if (error.code === "auth/user-not-found") {
@@ -90,40 +83,20 @@ export default function CompanyLoginPage() {
     setLoading(true)
 
     try {
-      // Check if already created by admin in users collection
-      const usersQuery = query(
-        collection(db, "users"),
-        where("email", "==", regEmail),
-        where("userType", "==", "company_user")
-      )
-      const usersSnap = await getDocs(usersQuery)
-
-      if (usersSnap.empty) {
+      const acct = await checkLegacyAccount(regEmail, "company_user")
+      if (!acct.exists || !acct.userId) {
         setError("This email is not registered as a company user. Your admin must add your email in User Management first.")
         setLoading(false)
         return
       }
 
-      const userDoc = usersSnap.docs[0];
-      const userData = userDoc.data();
-
-      // Check if they already have a firebaseUid (meaning they already registered auth)
-      if (userData.firebaseUid) {
+      if (acct.hasFirebaseUid) {
         setError("An account with this email is already fully registered. Please login instead.")
         setLoading(false)
         return
       }
 
-      // Fetch the company name for the success UI
-      let companyName = "Your Company";
-      if (userData.companyIds && userData.companyIds.length > 0) {
-        const companyDoc = await getDocs(query(collection(db, "companies"), where("__name__", "==", userData.companyIds[0])));
-        if (!companyDoc.empty) {
-          companyName = companyDoc.docs[0].data().name;
-        }
-      }
-
-      setVerifiedCompany({ id: userDoc.id, name: companyName, ...userData })
+      setVerifiedCompany({ id: acct.userId, name: acct.entityName || acct.name || "Your Company" })
       setRegStep("credentials")
     } catch (error) {
       setError("Verification failed. Please try again.")
@@ -150,16 +123,24 @@ export default function CompanyLoginPage() {
     setLoading(true)
 
     try {
-      // Create Firebase Auth account
       const credential = await createUserWithEmailAndPassword(auth, regEmail, regPassword)
-
-      // Update existing user document in Firestore with firebaseUid
-      const { doc, updateDoc } = await import("firebase/firestore")
-      await updateDoc(doc(db, "users", verifiedCompany.id), {
-        firebaseUid: credential.user.uid,
+      const idToken = await credential.user.getIdToken()
+      await completeLegacyFirebaseRegistration({
+        idToken,
+        userId: verifiedCompany.id,
         name: regName || verifiedCompany.name,
-        updatedAt: serverTimestamp(),
       })
+
+      try {
+        const { doc, updateDoc } = await import("firebase/firestore")
+        await updateDoc(doc(db, "users", verifiedCompany.id), {
+          firebaseUid: credential.user.uid,
+          name: regName || verifiedCompany.name,
+          updatedAt: serverTimestamp(),
+        })
+      } catch {
+        // Non-fatal: Cloud SQL already linked
+      }
 
       setRegSuccess(true)
     } catch (error: any) {

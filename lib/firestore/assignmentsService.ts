@@ -1,15 +1,4 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  orderBy
-} from "firebase/firestore"
+import { phase3AddDoc, phase3DeleteDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 
 export interface Assignment {
   id: string;
@@ -26,39 +15,24 @@ export interface Assignment {
   updatedAt?: any;
 }
 
-const assignmentsCollection = collection(db, 'assignments')
-
 export const assignmentsService = {
   getAll: async (): Promise<Assignment[]> => {
-    // Ordering by createdAt or similar is usually best here. We'll fetch all.
-    const snapshot = await getDocs(assignmentsCollection);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Assignment));
+    return phase3GetDocs<Assignment>("assignments");
   },
 
   add: async (data: Omit<Assignment, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
+    const id = await phase3AddDoc("assignments", {
       ...data,
       status: data.status || 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    return await addDoc(assignmentsCollection, payload);
+    });
+    return { id } as any;
   },
 
   update: async (id: string, data: Partial<Omit<Assignment, 'id'>>) => {
-    const docRef = doc(db, 'assignments', id);
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    };
-    return await updateDoc(docRef, payload);
+    return phase3UpdateDoc("assignments", id, data);
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, 'assignments', id);
-    return await deleteDoc(docRef);
+    return phase3DeleteDoc("assignments", id);
   },
 }

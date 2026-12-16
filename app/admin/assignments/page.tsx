@@ -1,8 +1,8 @@
 "use client"
 
 import React, { useState, useEffect, useMemo } from "react"
-import { db } from "@/lib/firebase"
-import { collection, getDocs } from "firebase/firestore"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
+import { usersService } from "@/lib/firestore/usersService"
 import { assignmentsService, type Assignment } from "@/lib/firestore/assignmentsService"
 import { toast } from "@/hooks/use-toast"
 
@@ -55,21 +55,21 @@ export default function AssignmentManagementPage() {
   const fetchInitialData = async () => {
     try {
       setLoading(true)
-      const [assnRes, vSnap, cSnap, bSnap, cafSnap, uSnap] = await Promise.all([
+      const [assnRes, vendorsList, companiesList, buildingsList, cafsList, usersList] = await Promise.all([
         assignmentsService.getAll(),
-        getDocs(collection(db, 'vendors')),
-        getDocs(collection(db, 'companies')),
-        getDocs(collection(db, 'buildings')),
-        getDocs(collection(db, 'cafetarias')),
-        getDocs(collection(db, 'users'))
+        phase3GetDocs<any>('vendors'),
+        phase3GetDocs<any>('companies'),
+        phase3GetDocs<any>('buildings'),
+        phase3GetDocs<any>('cafetarias'),
+        usersService.getAll()
       ])
 
       setData(assnRes)
-      setVendors(vSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setCompanies(cSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setBuildings(bSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setCafeterias(cafSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setUsers(uSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setVendors(vendorsList)
+      setCompanies(companiesList)
+      setBuildings(buildingsList)
+      setCafeterias(cafsList)
+      setUsers(usersList)
     } catch (error) {
       console.error(error)
       toast({ title: "Error", description: "Failed to load data", variant: "destructive" })

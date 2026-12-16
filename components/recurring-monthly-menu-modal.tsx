@@ -12,8 +12,7 @@ import {
   Loader2, X, Eye, FileText, Layers, Utensils, RefreshCw, ClipboardPaste, 
   ClipboardCopy, GripHorizontal
 } from "lucide-react"
-import { db } from "@/lib/firebase"
-import { collection, addDoc, doc, updateDoc, serverTimestamp, getDocs, query, where } from "firebase/firestore"
+import { phase3AddDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog"
 import { 
   companiesService, 
@@ -495,14 +494,8 @@ export function RecurringMonthlyMenuModal({
         setLoadingInitial(true)
 
         const [compsRes, bldgsRes] = await Promise.allSettled([
-          companiesService.getAll().catch(async () => {
-            const snap = await getDocs(collection(db, "companies"))
-            return snap.docs.map(d => ({ id: d.id, ...d.data() }))
-          }),
-          buildingsService.getAll().catch(async () => {
-            const snap = await getDocs(collection(db, "buildings"))
-            return snap.docs.map(d => ({ id: d.id, ...d.data() }))
-          })
+          companiesService.getAll().catch(() => phase3GetDocs<any>("companies")),
+          buildingsService.getAll().catch(() => phase3GetDocs<any>("buildings")),
         ])
 
         const loadedComps = compsRes.status === "fulfilled" && Array.isArray(compsRes.value) ? compsRes.value : []
@@ -807,15 +800,14 @@ export function RecurringMonthlyMenuModal({
   // Create New Item when not found in search
   const handleCreateItem = useCallback(async (name: string, category: string) => {
     try {
-      const newItemRef = await addDoc(collection(db, "menuItems"), {
+      const newItemId = await phase3AddDoc("menuItems", {
         name,
         category: category || "",
         status: "active",
         order: 999,
-        createdAt: serverTimestamp()
       })
       const newItem: MenuItem = { 
-        id: newItemRef.id, 
+        id: newItemId, 
         name, 
         category: category || "", 
         status: "active", 
@@ -1085,17 +1077,13 @@ export function RecurringMonthlyMenuModal({
         workDaysMode,
         masterTemplate,
         menuData: expandedMenuData,
-        updatedAt: serverTimestamp()
       }
 
       if (editMenu?.id) {
-        await updateDoc(doc(db, "companyMenus", editMenu.id), companyMenuPayload)
+        await phase3UpdateDoc("companyMenus", editMenu.id, companyMenuPayload)
         toast({ title: "Menu Updated!", description: `Updated 4-week recurring menu for ${selectedCompany.name}.` })
       } else {
-        await addDoc(collection(db, "companyMenus"), {
-          ...companyMenuPayload,
-          createdAt: serverTimestamp()
-        })
+        await phase3AddDoc("companyMenus", companyMenuPayload)
         toast({ 
           title: "4-Week Menu Published!", 
           description: `Successfully published 4-week recurring menu for ${selectedCompany.name} (${MONTHS.find(m => m.value === selectedMonth)?.label} ${selectedYear}).` 
@@ -1155,16 +1143,11 @@ export function RecurringMonthlyMenuModal({
         const targetBld = buildings.find(b => b.id === bId)
         if (!targetBld) continue
 
-        const q = query(
-          collection(db, "companyMenus"),
-          where("companyId", "==", selectedCompanyId),
-          where("buildingId", "==", bId)
-        )
-        const snap = await getDocs(q)
-        const existingDoc = snap.docs.find(d => {
-          const dData = d.data()
-          return dData.startDate === startDate && dData.endDate === endDate
-        })
+        const existingDocs = await phase3GetDocs<any>("companyMenus", [
+          { field: "companyId", operator: "==", value: selectedCompanyId },
+          { field: "buildingId", operator: "==", value: bId },
+        ])
+        const existingDoc = existingDocs.find(dData => dData.startDate === startDate && dData.endDate === endDate)
 
         const payload = {
           companyId: selectedCompanyId,
@@ -1180,16 +1163,12 @@ export function RecurringMonthlyMenuModal({
           workDaysMode,
           masterTemplate,
           menuData: expandedMenuData,
-          updatedAt: serverTimestamp()
         }
 
         if (existingDoc) {
-          await updateDoc(doc(db, "companyMenus", existingDoc.id), payload)
+          await phase3UpdateDoc("companyMenus", existingDoc.id, payload)
         } else {
-          await addDoc(collection(db, "companyMenus"), {
-            ...payload,
-            createdAt: serverTimestamp()
-          })
+          await phase3AddDoc("companyMenus", payload)
         }
         copiedCount++
       }

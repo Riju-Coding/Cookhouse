@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server"
 import OpenAI from "openai"
-import { doc, getDoc, collection, getDocs } from "firebase/firestore"
+import { doc, getDoc } from "firebase/firestore"
 import { db } from "@/lib/firebase"
-import { menuPlanningRulesService } from "@/lib/services"
+import { listLegacyCatalog } from "@/src/modules/vendor-erp/legacy-erp-stock.service"
+import { getMergedMenuPlanningRuleSql, listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service"
 
 export const runtime = "nodejs"
 export const maxDuration = 300
@@ -114,7 +115,7 @@ export async function POST(req: Request) {
     // --- Fetch Merged Menu Planning Rules (Grand Rules & Day Rules) ---
     let rulesText = ""
     try {
-      const mergedRule = await menuPlanningRulesService.getMergedRule(serviceId, subServiceId, companyId || null)
+      const mergedRule = await getMergedMenuPlanningRuleSql(serviceId, subServiceId, companyId || null)
       if (mergedRule) {
         const rulesParts: string[] = []
         if (mergedRule.grandRules && mergedRule.grandRules.length > 0) {
@@ -148,15 +149,13 @@ export async function POST(req: Request) {
     }
 
     // --- Fetch Meal Plans ---
-    const allMealPlansSnap = await getDocs(collection(db, "mealPlans"))
-    const mealPlanData = allMealPlansSnap.docs
-      .map(d => ({ id: d.id, ...(d.data() as any) }))
+    const allMealPlans = await listPhase3Docs("mealPlans")
+    const mealPlanData = allMealPlans
       .filter((mp: any) => mp.status === "active" || !mp.status)
 
     // --- Fetch Sub Meal Plans (including isRepeatPlan for staples) ---
-    const subMealPlansSnap = await getDocs(collection(db, "subMealPlans"))
-    const subMealPlans = subMealPlansSnap.docs
-      .map(d => ({ id: d.id, ...(d.data() as any) }))
+    const allSubMealPlans = await listPhase3Docs("subMealPlans")
+    const subMealPlans = allSubMealPlans
       .filter((smp: any) => smp.status === "active" || !smp.status)
 
     const repeatSmpIds = new Set(
@@ -164,35 +163,36 @@ export async function POST(req: Request) {
     )
 
     // --- Fetch ALL menu items ---
-    const itemsSnap = await getDocs(collection(db, "menuItems"))
-    const allItems = itemsSnap.docs.map(d => ({
+    const rawItems = await listPhase3Docs("menuItems")
+    const allItems = rawItems.map((d: any) => ({
       id: d.id,
-      name: (d.data() as any).name,
-      category: (d.data() as any).category || "",
+      name: d.name,
+      category: d.category || "",
     }))
     const availableItems = allItems.slice(0, 500)
 
     // --- Fetch Buildings & Companies for Strict Building Assignment Validation ---
-    const [buildingsSnap, companiesSnap, structAssignSnap] = await Promise.all([
-      getDocs(collection(db, "buildings")),
-      getDocs(collection(db, "companies")),
-      getDocs(collection(db, "mealPlanStructureAssignments")),
+    const [buildingsRaw, companiesRaw, structAssignRaw, servicesRaw, subServicesRaw] = await Promise.all([
+      listPhase3Docs("buildings"),
+      listPhase3Docs("companies"),
+      listPhase3Docs("mealPlanStructureAssignments"),
+      listLegacyCatalog("services"),
+      listLegacyCatalog("subServices"),
     ])
 
     const activeBuildingIds = new Set(
-      buildingsSnap.docs
-        .filter(d => (d.data() as any).status === "active" || !(d.data() as any).status)
-        .map(d => d.id)
+      buildingsRaw
+        .filter((d: any) => d.status === "active" || !d.status)
+        .map((d: any) => d.id)
     )
     const activeCompanyIds = new Set(
-      companiesSnap.docs
-        .filter(d => (d.data() as any).status === "active" || !(d.data() as any).status)
-        .map(d => d.id)
+      companiesRaw
+        .filter((d: any) => d.status === "active" || !d.status)
+        .map((d: any) => d.id)
     )
 
     // Only include structure assignments that have a valid, active building and company
-    let allStructAssignments = structAssignSnap.docs
-      .map(d => ({ id: d.id, ...(d.data() as any) }))
+    let allStructAssignments = structAssignRaw
       .filter((a: any) => {
         if (a.status !== "active" && a.status !== undefined) return false
         // CRITICAL: Must have a valid active building assigned!
@@ -205,10 +205,8 @@ export async function POST(req: Request) {
       })
 
     // --- Resolve Service/SubService names ---
-    const serviceDoc = await getDoc(doc(db, "services", serviceId))
-    const serviceName = serviceDoc.exists() ? serviceDoc.data().name : serviceId
-    const subServiceDoc = await getDoc(doc(db, "subServices", subServiceId))
-    const subServiceName = subServiceDoc.exists() ? subServiceDoc.data().name : subServiceId
+    const serviceName = servicesRaw.find((s: any) => s.id === serviceId)?.name || serviceId
+    const subServiceName = subServicesRaw.find((s: any) => s.id === subServiceId)?.name || subServiceId
 
     // --- Build the VALID CELLS MAP ---
     // For each date, determine the day-of-week, then check structure assignments

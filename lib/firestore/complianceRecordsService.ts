@@ -1,21 +1,12 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  orderBy,
-  where,
-  getDoc,
-  limit as firestoreLimit
-} from "firebase/firestore"
+import {
+  phase5AddDoc,
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+} from "@/lib/legacy-phase5-client"
 import type { ComplianceTemplateType } from "./complianceTemplatesService"
 
-// ─── Record Item (Menu item with readings) ──────────────────────
 export interface ComplianceRecordItem {
   menuItemId: string
   menuItemName: string
@@ -27,38 +18,34 @@ export interface ComplianceRecordItem {
   temperatureUnit?: '°C' | '°F'
   quantity?: number
   quantityUnit?: string
-  receivingQty?: number       // Qty received at destination (for dispatch)
-  receivingTemp?: number      // Temp at receiving end (for dispatch)
-  receivedBy?: string         // Employee name who received
+  receivingQty?: number
+  receivingTemp?: number
+  receivedBy?: string
   receivedByEmployeeId?: string
   photoUrl?: string
   notes?: string
 }
 
-// ─── Vehicle Condition Snapshot ─────────────────────────────────
 export interface VehicleConditionSnapshot {
   hygiene: 'hygienic' | 'unhygienic'
   fuelSufficient: boolean
-  checks: Record<string, boolean | string | number>  // Dynamic checks from vendor config
+  checks: Record<string, boolean | string | number>
   notes?: string
   photoUrls?: string[]
 }
 
-// ─── Answer for general checklist ───────────────────────────────
 export interface ComplianceAnswer {
   fieldId: string
   value: string | number | boolean
   photoUrl?: string
 }
 
-// ─── Record Status ──────────────────────────────────────────────
 export type ComplianceRecordStatus = 'draft' | 'submitted' | 'approved' | 'flagged' | 'rejected'
 
-// ─── Main Record Interface ──────────────────────────────────────
 export interface ComplianceRecord {
   id: string
   templateId: string
-  templateName?: string       // Denormalized for easy display
+  templateName?: string
   templateType: ComplianceTemplateType
   vendorId: string
   vendorName?: string
@@ -68,16 +55,16 @@ export interface ComplianceRecord {
   buildingName?: string
   cafetariaId?: string
   areaId?: string
-  date: string                // ISO date string: '2026-05-20'
+  date: string
   shift?: 'morning' | 'afternoon' | 'evening'
-  batchNumber?: string        // Auto-generated: CompanyName-BuildingShort-MealPlan-SMP-Random
-  vehicleId?: string          // For dispatch records
-  vehicleNumber?: string      // Denormalized
+  batchNumber?: string
+  vehicleId?: string
+  vehicleNumber?: string
   vehicleCondition?: VehicleConditionSnapshot
   items: ComplianceRecordItem[]
-  answers: ComplianceAnswer[]  // For general_checklist questions
+  answers: ComplianceAnswer[]
   status: ComplianceRecordStatus
-  submittedBy?: string        // userId
+  submittedBy?: string
   submittedByName?: string
   approvedBy?: string
   approvedByName?: string
@@ -88,169 +75,110 @@ export interface ComplianceRecord {
 }
 
 const COLLECTION_NAME = 'complianceRecords'
-const recordsCollection = collection(db, COLLECTION_NAME)
 
 export const complianceRecordsService = {
   getAll: async (): Promise<ComplianceRecord[]> => {
-    const q = query(recordsCollection, orderBy("date", "desc"))
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceRecord))
+    return phase5GetDocs<ComplianceRecord>(COLLECTION_NAME, undefined, { field: 'date', dir: 'desc' })
   },
 
   getById: async (id: string): Promise<ComplianceRecord | null> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const docSnap = await getDoc(docRef)
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as ComplianceRecord
-    }
-    return null
+    return phase5GetDoc<ComplianceRecord>(COLLECTION_NAME, id)
   },
 
   getByDateRange: async (
-    vendorId: string, 
-    startDate: string, 
+    vendorId: string,
+    startDate: string,
     endDate: string
   ): Promise<ComplianceRecord[]> => {
-    const q = query(
-      recordsCollection,
-      where("vendorId", "==", vendorId),
-      where("date", ">=", startDate),
-      where("date", "<=", endDate),
-      orderBy("date", "desc")
+    return phase5GetDocs<ComplianceRecord>(
+      COLLECTION_NAME,
+      [
+        { field: 'vendorId', operator: '==', value: vendorId },
+        { field: 'date', operator: '>=', value: startDate },
+        { field: 'date', operator: '<=', value: endDate },
+      ],
+      { field: 'date', dir: 'desc' }
     )
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceRecord))
   },
 
   getByCompanyBuilding: async (
-    companyId: string, 
-    buildingId: string, 
+    companyId: string,
+    buildingId: string,
     date?: string
   ): Promise<ComplianceRecord[]> => {
-    let q
-    if (date) {
-      q = query(
-        recordsCollection,
-        where("companyId", "==", companyId),
-        where("buildingId", "==", buildingId),
-        where("date", "==", date),
-        orderBy("date", "desc")
-      )
-    } else {
-      q = query(
-        recordsCollection,
-        where("companyId", "==", companyId),
-        where("buildingId", "==", buildingId),
-        orderBy("date", "desc"),
-        firestoreLimit(50)
-      )
-    }
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceRecord))
+    const filters: any[] = [
+      { field: 'companyId', operator: '==', value: companyId },
+      { field: 'buildingId', operator: '==', value: buildingId },
+    ]
+    if (date) filters.push({ field: 'date', operator: '==', value: date })
+    const items = await phase5GetDocs<ComplianceRecord>(
+      COLLECTION_NAME,
+      filters,
+      { field: 'date', dir: 'desc' }
+    )
+    return date ? items : items.slice(0, 50)
   },
 
   getByTemplate: async (templateId: string): Promise<ComplianceRecord[]> => {
-    const q = query(
-      recordsCollection,
-      where("templateId", "==", templateId),
-      orderBy("date", "desc"),
-      firestoreLimit(100)
+    const items = await phase5GetDocs<ComplianceRecord>(
+      COLLECTION_NAME,
+      [{ field: 'templateId', operator: '==', value: templateId }],
+      { field: 'date', dir: 'desc' }
     )
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceRecord))
+    return items.slice(0, 100)
   },
 
   getRecent: async (count: number = 50): Promise<ComplianceRecord[]> => {
-    const q = query(
-      recordsCollection,
-      orderBy("date", "desc"),
-      firestoreLimit(count)
+    return phase5GetDocs<ComplianceRecord>(
+      COLLECTION_NAME,
+      undefined,
+      { field: 'date', dir: 'desc' },
+      { limit: count }
     )
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceRecord))
   },
 
   getPending: async (): Promise<ComplianceRecord[]> => {
-    // Fetch all records that are submitted or flagged. 
-    // We fetch them without orderBy to avoid needing a complex index, then sort locally.
-    const q1 = query(recordsCollection, where("status", "==", "submitted"));
-    const q2 = query(recordsCollection, where("status", "==", "flagged"));
-    
-    const [snap1, snap2] = await Promise.all([getDocs(q1), getDocs(q2)]);
-    
-    const records = [...snap1.docs, ...snap2.docs].map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceRecord));
-    
+    const all = await phase5GetDocs<ComplianceRecord>(COLLECTION_NAME, undefined, { field: 'date', dir: 'desc' })
+    const records = all.filter(r => r.status === 'submitted' || r.status === 'flagged')
     return records.sort((a, b) => {
-      const timeA = a.date ? new Date(a.date).getTime() : 0;
-      const timeB = b.date ? new Date(b.date).getTime() : 0;
-      return timeB - timeA;
-    });
+      const timeA = a.date ? new Date(a.date).getTime() : 0
+      const timeB = b.date ? new Date(b.date).getTime() : 0
+      return timeB - timeA
+    })
   },
 
-  // Admin can update status (approve/flag/reject)
   updateStatus: async (
-    id: string, 
-    status: ComplianceRecordStatus, 
-    approvedBy?: string, 
+    id: string,
+    status: ComplianceRecordStatus,
+    approvedBy?: string,
     approvedByName?: string,
     approvalNotes?: string
   ) => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    return await updateDoc(docRef, {
+    await phase5UpdateDoc(COLLECTION_NAME, id, {
       status,
       ...(approvedBy ? { approvedBy } : {}),
       ...(approvedByName ? { approvedByName } : {}),
       ...(approvalNotes ? { approvalNotes } : {}),
-      updatedAt: serverTimestamp(),
     })
   },
 
-  // Mobile app creates records
   add: async (data: Omit<ComplianceRecord, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
+    const id = await phase5AddDoc(COLLECTION_NAME, {
       ...data,
       status: data.status || 'submitted',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }
-    return await addDoc(recordsCollection, payload)
+    })
+    return { id }
   },
 
   update: async (id: string, data: Partial<Omit<ComplianceRecord, 'id'>>) => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    }
-    return await updateDoc(docRef, payload)
+    await phase5UpdateDoc(COLLECTION_NAME, id, data as Record<string, any>)
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    return await deleteDoc(docRef)
+    await phase5DeleteDoc(COLLECTION_NAME, id)
   },
 }
 
-// ─── Batch Number Generator ─────────────────────────────────────
-// Format: {CompanyShort}-{BuildingShort}-{MealPlan}-{SubMealPlan}-{RandomSuffix}
 export function generateBatchNumber(
   companyName: string,
   buildingName: string,
@@ -263,6 +191,6 @@ export function generateBatchNumber(
   const shortSMP = subMealPlanName.replace(/[^a-zA-Z0-9]/g, '').substring(0, 3).toUpperCase()
   const random = Math.random().toString(36).substring(2, 6).toUpperCase()
   const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '')
-  
+
   return `${shortCompany}-${shortBuilding}-${shortMP}-${shortSMP}-${dateStr}-${random}`
 }

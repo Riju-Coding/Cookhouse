@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword } from "firebase/auth"
 import { collection, query, where, getDocs, addDoc, serverTimestamp } from "firebase/firestore"
 import { auth, db } from "@/lib/firebase"
+import { checkLegacyAccount, completeLegacyFirebaseRegistration, syncFirebaseSessionToSql } from "@/lib/legacy-iam-client"
 
 // UI Components
 import { Button } from "@/components/ui/button"
@@ -41,33 +42,26 @@ export default function VendorLoginPage() {
     setLoading(true)
 
     try {
-      const usersQuery = query(
-        collection(db, "users"),
-        where("email", "==", email)
-      )
-      const userSnap = await getDocs(usersQuery)
-
-      if (userSnap.empty) {
+      const acct = await checkLegacyAccount(email)
+      if (!acct.exists) {
         setError("No vendor account found with this email. Please register first.")
         setLoading(false)
         return
       }
-
-      const userData = userSnap.docs[0].data()
-
-      if (userData.userType !== "vendor_staff") {
+      if (acct.userType !== "vendor_staff") {
         setError("This account is not a vendor login. Please use the correct login page.")
         setLoading(false)
         return
       }
-
-      if (userData.status === "inactive") {
+      if (acct.status === "inactive") {
         setError("Account is disabled. Contact your administrator.")
         setLoading(false)
         return
       }
 
-      await signInWithEmailAndPassword(auth, email, password)
+      const cred = await signInWithEmailAndPassword(auth, email, password)
+      const idToken = await cred.user.getIdToken()
+      await syncFirebaseSessionToSql(idToken)
       router.push("/admin")
     } catch (error: any) {
       if (error.code === "auth/user-not-found") {
@@ -89,40 +83,20 @@ export default function VendorLoginPage() {
     setLoading(true)
 
     try {
-      // Check if already created by admin in users collection
-      const usersQuery = query(
-        collection(db, "users"),
-        where("email", "==", regEmail),
-        where("userType", "==", "vendor_staff")
-      )
-      const usersSnap = await getDocs(usersQuery)
-
-      if (usersSnap.empty) {
+      const acct = await checkLegacyAccount(regEmail, "vendor_staff")
+      if (!acct.exists || !acct.userId) {
         setError("This email is not registered as a vendor user. Your admin must add your email in User Management first.")
         setLoading(false)
         return
       }
 
-      const userDoc = usersSnap.docs[0];
-      const userData = userDoc.data();
-
-      // Check if they already have a firebaseUid (meaning they already registered auth)
-      if (userData.firebaseUid) {
+      if (acct.hasFirebaseUid) {
         setError("An account with this email is already fully registered. Please login instead.")
         setLoading(false)
         return
       }
 
-      // Fetch the vendor name for the success UI
-      let vendorName = "Your Vendor";
-      if (userData.vendorId) {
-        const vendorDoc = await getDocs(query(collection(db, "vendors"), where("__name__", "==", userData.vendorId)));
-        if (!vendorDoc.empty) {
-          vendorName = vendorDoc.docs[0].data().name;
-        }
-      }
-
-      setVerifiedVendor({ id: userDoc.id, name: vendorName, ...userData })
+      setVerifiedVendor({ id: acct.userId, name: acct.entityName || acct.name || "Your Vendor" })
       setRegStep("credentials")
     } catch (error) {
       setError("Verification failed. Please try again.")
@@ -149,16 +123,24 @@ export default function VendorLoginPage() {
     setLoading(true)
 
     try {
-      // Create Firebase Auth account
       const credential = await createUserWithEmailAndPassword(auth, regEmail, regPassword)
-
-      // Update existing user document in Firestore with firebaseUid
-      const { doc, updateDoc } = await import("firebase/firestore")
-      await updateDoc(doc(db, "users", verifiedVendor.id), {
-        firebaseUid: credential.user.uid,
+      const idToken = await credential.user.getIdToken()
+      await completeLegacyFirebaseRegistration({
+        idToken,
+        userId: verifiedVendor.id,
         name: regName || verifiedVendor.name,
-        updatedAt: serverTimestamp(),
       })
+
+      try {
+        const { doc, updateDoc } = await import("firebase/firestore")
+        await updateDoc(doc(db, "users", verifiedVendor.id), {
+          firebaseUid: credential.user.uid,
+          name: regName || verifiedVendor.name,
+          updatedAt: serverTimestamp(),
+        })
+      } catch {
+        // Non-fatal: Cloud SQL already linked
+      }
 
       setRegSuccess(true)
     } catch (error: any) {

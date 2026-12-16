@@ -2,8 +2,7 @@
 
 import { useMemo, useState, useEffect } from "react"
 import { useAuth } from "./use-auth"
-import { collection, query, where, getDocs } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
 
 export function useEntityScope() {
   const { userProfile, isSuperAdmin } = useAuth()
@@ -36,12 +35,10 @@ export function useEntityScope() {
 
       // Otherwise (Vendor Admin), fetch all companies assigned to the vendor
       try {
-        const q = query(
-          collection(db, "companies"),
-          where("vendorIds", "array-contains", entityId)
-        )
-        const snap = await getDocs(q)
-        const ids = snap.docs.map(doc => doc.id)
+        const docs = await phase3GetDocs<{ id: string }>("companies", [
+          { field: "vendorIds", operator: "array-contains", value: entityId },
+        ])
+        const ids = docs.map(doc => doc.id)
         setAssignedCompanyIds(ids)
       } catch (error) {
         console.error("Error fetching assigned companies:", error)

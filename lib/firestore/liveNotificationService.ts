@@ -1,5 +1,6 @@
-import { collection, addDoc, serverTimestamp, query, where, orderBy, limit, onSnapshot, Timestamp } from "firebase/firestore"
-import { db } from "../firebase"
+import { Timestamp } from "firebase/firestore"
+import { phase5AddDoc, phase5GetDocs, toFirestoreTimestamp } from "@/lib/legacy-phase5-client"
+import { subscribeSseTopics } from "@/lib/realtime-sse-client"
 
 export interface LiveNotificationPayload {
   ticketId: string
@@ -36,11 +37,10 @@ export interface LiveNotificationItem {
 
 export const liveNotificationService = {
   /**
-   * Shoot a live notification across mobile devices (Expo Push) and realtime in-app listeners.
+   * Shoot a live notification across mobile devices (Expo Push) and Cloud SQL live_notifications.
    */
   async shootTicketNotification(data: LiveNotificationPayload): Promise<{ success: boolean; notificationId?: string }> {
     try {
-      // Trigger the server API route which dispatches Expo push notifications and saves live_notifications
       const res = await fetch("/api/notifications/shoot", {
         method: "POST",
         headers: {
@@ -53,15 +53,14 @@ export const liveNotificationService = {
         const json = await res.json()
         return { success: true, notificationId: json.notificationId }
       } else {
-        console.warn("API route shoot failed, falling back to direct Firestore record:", await res.text())
+        console.warn("API route shoot failed, falling back to Phase 5 SQL save:", await res.text())
       }
     } catch (apiErr) {
-      console.warn("Network error reaching /api/notifications/shoot, saving to Firestore fallback:", apiErr)
+      console.warn("Network error reaching /api/notifications/shoot:", apiErr)
     }
 
-    // Direct Firestore fallback
     try {
-      const notifDocRef = await addDoc(collection(db, "live_notifications"), {
+      const id = await phase5AddDoc("live_notifications", {
         type: "feedback_ticket",
         ticketId: data.ticketId,
         title: `🎫 New Feedback: ${data.category || "General"}`,
@@ -75,32 +74,49 @@ export const liveNotificationService = {
         category: data.category || "General",
         priority: data.priority || "Medium",
         creatorName: data.creatorName || "Public Guest",
-        createdAt: serverTimestamp(),
+        createdAt: new Date().toISOString(),
         readBy: [],
       })
-      return { success: true, notificationId: notifDocRef.id }
+      return { success: true, notificationId: id }
     } catch (fallbackErr) {
-      console.error("Direct fallback failed to save live notification:", fallbackErr)
+      console.error("Failed to save live notification:", fallbackErr)
       return { success: false }
     }
   },
 
   /**
-   * Subscribe to recent live notifications in realtime.
+   * Subscribe to recent live notifications via SSE push + 60s Cloud SQL fallback sync.
    */
   subscribe(callback: (notifications: LiveNotificationItem[]) => void) {
-    const q = query(
-      collection(db, "live_notifications"),
-      orderBy("createdAt", "desc"),
-      limit(20)
-    )
+    let active = true
 
-    return onSnapshot(q, (snapshot) => {
-      const items: LiveNotificationItem[] = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as any),
-      }))
-      callback(items)
-    })
+    const poll = async () => {
+      try {
+        const rows = await phase5GetDocs<any>(
+          "live_notifications",
+          undefined,
+          { field: "createdAt", dir: "desc" },
+          { limit: 20 }
+        )
+        if (!active) return
+        callback(
+          rows.map((d) => ({
+            ...d,
+            createdAt: toFirestoreTimestamp(d.createdAt),
+          })) as LiveNotificationItem[]
+        )
+      } catch (err) {
+        console.warn("[Phase5 SQL] Failed to load live_notifications:", err)
+      }
+    }
+
+    poll()
+    const unsubSse = subscribeSseTopics(["notification", "ticket"], poll)
+    const timer = setInterval(poll, 60000)
+    return () => {
+      active = false
+      unsubSse()
+      clearInterval(timer)
+    }
   },
 }

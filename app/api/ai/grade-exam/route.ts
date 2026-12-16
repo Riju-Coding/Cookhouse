@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server"
 import OpenAI from "openai"
-import { techCandidatesService, techRoundsService } from "@/lib/services"
+import { systemGetPhase5Doc, systemUpdatePhase5Doc } from "@/src/modules/ops/legacy-phase5.service"
+import type { TechCandidate, TechRound } from "@/lib/types"
 
 export const runtime = "nodejs"
 export const maxDuration = 300 // allow up to 5 minutes
@@ -15,8 +16,8 @@ export async function POST(req: Request) {
     }
 
     const [candidate, round] = await Promise.all([
-      techCandidatesService.getById(candidateId),
-      techRoundsService.getById(roundId)
+      systemGetPhase5Doc("techCandidates", candidateId) as Promise<TechCandidate | null>,
+      systemGetPhase5Doc("techRounds", roundId) as Promise<TechRound | null>,
     ])
 
     if (!candidate || !round) {
@@ -75,9 +76,9 @@ Do NOT output Markdown. Just output plain text with the score clearly stated.
       parsedScore = parseInt(scoreMatch[1], 10)
     }
 
-    await techCandidatesService.update(candidateId, {
+    await systemUpdatePhase5Doc("techCandidates", candidateId, {
       score: parsedScore,
-      feedback: feedback
+      feedback: feedback,
     })
 
     return NextResponse.json({ success: true, score: parsedScore })

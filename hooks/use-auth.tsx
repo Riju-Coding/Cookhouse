@@ -5,6 +5,7 @@ import { type User as FirebaseUser, signInWithEmailAndPassword, signOut as fireb
 import { collection, query, where, getDocs, onSnapshot, or, type Unsubscribe } from "firebase/firestore"
 import { auth, db } from "@/lib/firebase"
 import { loginSessionService } from "@/lib/firestore/loginSessionService"
+import { checkLegacyAccount, legacyIamFetch, syncFirebaseSessionToSql } from "@/lib/legacy-iam-client"
 import { useDesktopAgent } from "./useDesktopAgent"
 
 // ─── TYPES ──────────────────────────────────────────────────────────────────────
@@ -294,70 +295,101 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     accessUnsubRef.current = unsubscribe
   }, [])
 
-  // ─── Firebase Auth state listener ─────────────────────────────────────────────
+  const startSessionForProfile = useCallback((profile: UserProfile) => {
+    if (loginSessionIdRef.current) return
+    setLoginSessionError(null)
+    const storedSessionStr = localStorage.getItem('cookhouse_session')
+    let storedSessionId = null
+    if (storedSessionStr) {
+      try {
+        const stored = JSON.parse(storedSessionStr)
+        const today = new Date().toDateString()
+        if (stored.userId === profile.id && stored.date === today) {
+          storedSessionId = stored.id
+        }
+      } catch {}
+    }
+
+    if (storedSessionId) {
+      setLoginSessionId(storedSessionId)
+      loginSessionIdRef.current = storedSessionId
+    } else {
+      loginSessionService.startSession(profile.id, profile.name, profile.roleKey || profile.userType).then(id => {
+        setLoginSessionId(id)
+        loginSessionIdRef.current = id
+        localStorage.setItem('cookhouse_session', JSON.stringify({
+          id,
+          userId: profile.id,
+          date: new Date().toDateString()
+        }))
+      }).catch(err => {
+        console.error("Login session failed:", err)
+        setLoginSessionError(err.message || "Failed to start session")
+      })
+    }
+  }, [])
+
+  // ─── Firebase Auth state listener (+ Cloud SQL primary profile/access) ───────
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       setUser(firebaseUser)
 
       if (firebaseUser) {
-        setAccessLoading(true) // Reset access loading when auth changes
+        setAccessLoading(true)
+
+        try {
+          const idToken = await firebaseUser.getIdToken()
+          if (idToken) {
+            await syncFirebaseSessionToSql(idToken)
+          }
+          const sqlSession = await legacyIamFetch<{
+            profile: UserProfile
+            allowedRoutes: string[]
+            isSuperAdmin: boolean
+          }>("/api/v1/iam/legacy/session")
+
+          setUserProfile(sqlSession.profile)
+          setAllowedRoutes(new Set(sqlSession.allowedRoutes))
+          setAccessLoading(false)
+          startSessionForProfile(sqlSession.profile)
+          setAuthLoading(false)
+          return
+        } catch {
+          // Fallback to Firestore profile + access listener if Cloud SQL lookup isn't provisioned yet
+        }
 
         const profile = await resolveUserProfile(firebaseUser)
-        console.log("DEBUG: resolveUserProfile result:", profile)
         setUserProfile(profile)
 
         if (profile) {
-          // Setup listener — this will set accessLoading=false when ready
-          console.log("DEBUG: Calling setupAccessListener")
           setupAccessListener(profile)
-          
-          // Start a new login session if not already started
-          if (!loginSessionIdRef.current) {
-            setLoginSessionError(null)
-            
-            // Check local storage for an active session ID for today
-            const storedSessionStr = localStorage.getItem('cookhouse_session');
-            let storedSessionId = null;
-            if (storedSessionStr) {
-              try {
-                const stored = JSON.parse(storedSessionStr);
-                // Only reuse if it's from today and same user
-                const today = new Date().toDateString();
-                if (stored.userId === profile.id && stored.date === today) {
-                  storedSessionId = stored.id;
-                }
-              } catch (e) {}
-            }
-
-            if (storedSessionId) {
-              setLoginSessionId(storedSessionId);
-              loginSessionIdRef.current = storedSessionId;
-            } else {
-              loginSessionService.startSession(profile.id, profile.name, profile.roleKey || profile.userType).then(id => {
-                setLoginSessionId(id)
-                loginSessionIdRef.current = id
-                localStorage.setItem('cookhouse_session', JSON.stringify({
-                  id,
-                  userId: profile.id,
-                  date: new Date().toDateString()
-                }));
-              }).catch(err => {
-                console.error("Login session failed:", err)
-                setLoginSessionError(err.message || "Failed to start session")
-              })
-            }
-          }
+          startSessionForProfile(profile)
         } else {
-          // No profile in users collection
           setAllowedRoutes(new Set())
           setAccessLoading(false)
         }
       } else {
-        // Signed out
         if (accessUnsubRef.current) {
           accessUnsubRef.current()
           accessUnsubRef.current = null
         }
+
+        // Support native INhouseFM Cloud SQL cookie sessions (e.g. /inhouse-login) without Firebase
+        try {
+          const sqlSession = await legacyIamFetch<{
+            profile: UserProfile
+            allowedRoutes: string[]
+          }>("/api/v1/iam/legacy/session")
+          setUserProfile(sqlSession.profile)
+          setAllowedRoutes(new Set(sqlSession.allowedRoutes))
+          setAccessLoading(false)
+          startSessionForProfile(sqlSession.profile)
+          setAuthLoading(false)
+          return
+        } catch {
+          // Signed out everywhere
+        }
+
         if (loginSessionIdRef.current) {
           loginSessionService.endSession(loginSessionIdRef.current).catch(console.error)
           setLoginSessionId(null)
@@ -378,7 +410,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         accessUnsubRef.current()
       }
     }
-  }, [resolveUserProfile, setupAccessListener])
+  }, [resolveUserProfile, setupAccessListener, startSessionForProfile])
 
   // ─── Route access check ───────────────────────────────────────────────────────
   
@@ -426,27 +458,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // ─── Sign In ──────────────────────────────────────────────────────────────────
   const signIn = async (email: string, password: string): Promise<SignInResult> => {
     try {
-      // Check if user exists in users collection
-      const usersQuery = query(collection(db, "users"), where("email", "==", email))
-      const querySnapshot = await getDocs(usersQuery)
+      let accountUserType: UserType | undefined
+      let accountStatus: string | undefined
 
-      if (querySnapshot.empty) {
-        return { success: false, error: "User not authorized for admin access" }
+      try {
+        const acct = await checkLegacyAccount(email)
+        if (!acct.exists) {
+          return { success: false, error: "User not authorized for admin access" }
+        }
+        accountUserType = acct.userType
+        accountStatus = acct.status
+      } catch {
+        const usersQuery = query(collection(db, "users"), where("email", "==", email))
+        const querySnapshot = await getDocs(usersQuery)
+        if (querySnapshot.empty) {
+          return { success: false, error: "User not authorized for admin access" }
+        }
+        const userData = querySnapshot.docs[0].data()
+        accountUserType = userData.userType
+        accountStatus = userData.status
       }
 
-      const userData = querySnapshot.docs[0].data()
-
-      // Check if user is active
-      if (userData.status === "inactive") {
+      if (accountStatus === "inactive") {
         return { success: false, error: "Account is disabled. Contact your administrator." }
       }
 
-      // Proceed with Firebase auth
-      await signInWithEmailAndPassword(auth, email, password)
-
-      return {
-        success: true,
-        userType: userData.userType || "company_user",
+      try {
+        const cred = await signInWithEmailAndPassword(auth, email, password)
+        const idToken = await cred.user.getIdToken()
+        await syncFirebaseSessionToSql(idToken)
+        return {
+          success: true,
+          userType: accountUserType || "company_user",
+        }
+      } catch (fbErr: any) {
+        const pgLogin = await fetch("/api/v1/auth/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ email: email.trim(), password }),
+        })
+        if (pgLogin.ok) {
+          return {
+            success: true,
+            userType: accountUserType || "company_user",
+          }
+        }
+        throw fbErr
       }
     } catch (error: any) {
       console.error("Sign in error:", error)
@@ -474,6 +532,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setLoginSessionId(null)
         loginSessionIdRef.current = null
       }
+      await legacyIamFetch("/api/v1/auth/logout", { method: "POST" }).catch(() => {})
       await firebaseSignOut(auth)
       setUserProfile(null)
       setAllowedRoutes(new Set())

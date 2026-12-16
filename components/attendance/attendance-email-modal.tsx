@@ -58,7 +58,7 @@ const DEFAULT_SETTINGS: SmtpSettings = {
   port: 465,
   secure: true,
   user: "it-team@cookhouse.in",
-  pass: "zbro qpdc plol gxzd",
+  pass: "",
   fromName: "Cookhouse IT Team",
   fromEmail: "it-team@cookhouse.in",
   to: "sanjiv@cookhouse.in",
@@ -110,10 +110,7 @@ export function AttendanceEmailModal({
       const res = await fetch("/api/attendance/smtp-settings")
       const data = await res.json()
       if (data.settings) {
-        const loadedPass = (!data.settings.pass || data.settings.pass === "ItCookhouse@!@#123")
-          ? DEFAULT_SETTINGS.pass
-          : data.settings.pass
-        setSettings({ ...data.settings, pass: loadedPass })
+        setSettings({ ...data.settings, pass: "" })
         setShootTo(data.settings.to || DEFAULT_SETTINGS.to)
         setShootCc(data.settings.cc || DEFAULT_SETTINGS.cc)
       }
@@ -531,7 +528,7 @@ export function AttendanceEmailModal({
                         value={settings.pass}
                         onChange={(e) => setSettings(prev => ({ ...prev, pass: e.target.value }))}
                         className="h-8 text-xs bg-white pr-8 font-mono"
-                        placeholder="ItCookhouse@!@#123"
+                        placeholder="Leave blank to keep stored password"
                       />
                       <button
                         type="button"

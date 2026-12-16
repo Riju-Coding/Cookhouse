@@ -1,16 +1,10 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  orderBy,
-  getDoc
-} from "firebase/firestore"
+import {
+  phase5AddDoc,
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+} from "@/lib/legacy-phase5-client"
 
 export interface ComplianceForm {
   id: string;
@@ -20,55 +14,35 @@ export interface ComplianceForm {
   buildingId: string;
   cafetariaId: string;
   areaId?: string;
-  frequency: 'daily' | 'weekly' | 'monthly' | 'custom'; // Added more options for completeness
-  assignedRole: string; // roleId here, assuming a user role exists
+  frequency: 'daily' | 'weekly' | 'monthly' | 'custom';
+  assignedRole: string;
   status: 'active' | 'inactive';
   createdAt?: any;
   updatedAt?: any;
 }
 
-const complianceFormsCollection = collection(db, 'complianceForms')
-
 export const complianceFormsService = {
   getAll: async (): Promise<ComplianceForm[]> => {
-    const q = query(complianceFormsCollection, orderBy("name"));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceForm));
+    return phase5GetDocs<ComplianceForm>('complianceForms', undefined, { field: 'name', dir: 'asc' });
   },
 
   getById: async (id: string): Promise<ComplianceForm | null> => {
-    const docRef = doc(db, 'complianceForms', id);
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as ComplianceForm;
-    }
-    return null;
+    return phase5GetDoc<ComplianceForm>('complianceForms', id);
   },
 
   add: async (data: Omit<ComplianceForm, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
+    const id = await phase5AddDoc('complianceForms', {
       ...data,
       status: data.status || 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    return await addDoc(complianceFormsCollection, payload);
+    });
+    return { id };
   },
 
   update: async (id: string, data: Partial<Omit<ComplianceForm, 'id'>>) => {
-    const docRef = doc(db, 'complianceForms', id);
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    };
-    return await updateDoc(docRef, payload);
+    await phase5UpdateDoc('complianceForms', id, data as Record<string, any>);
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, 'complianceForms', id);
-    return await deleteDoc(docRef);
+    await phase5DeleteDoc('complianceForms', id);
   },
 }

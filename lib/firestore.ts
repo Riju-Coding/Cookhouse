@@ -1,6 +1,11 @@
-import { collection, addDoc, updateDoc, deleteDoc, doc, getDocs, query, orderBy, Timestamp, where } from "firebase/firestore"
+import { collection, addDoc, setDoc, updateDoc, deleteDoc, doc, getDocs, query, orderBy, Timestamp, where } from "firebase/firestore"
 import { db } from "./firebase"
 import { requireAuth } from "./auth-guard"
+import { legacyIamFetch, bestEffortMirror } from "./legacy-iam-client"
+import { phase3AddDoc, phase3DeleteDoc, phase3GetDocs, phase3UpdateDoc } from "./legacy-phase3-client"
+import { phase4AddDoc, phase4DeleteDoc, phase4GetDocs, phase4UpdateDoc } from "./legacy-phase4-client"
+import type { PackNetUnit, IngredientPriceRecord } from "./ingredient-pricing"
+export * from "./ingredient-pricing"
 
 export interface BaseEntity {
   id: string
@@ -43,18 +48,6 @@ export interface Supplier extends BaseEntity {
   contactPerson?: string
 }
 
-export interface IngredientPriceRecord {
-  id?: string
-  effectiveDate: string // YYYY-MM-DD
-  price: number // in INR (₹)
-  unit: string // e.g. "Kg", "Ltr", "Pcs"
-  session?: string // e.g., "Regular", "Summer Season", "Winter Season", "April Mandi", etc.
-  notes?: string // optional notes (e.g. "Mandi wholesale rate", "Contract rate")
-  createdAt?: string
-  updatedAt?: string
-  updatedBy?: string
-}
-
 export interface Ingredient extends BaseEntity {
   hsn: string
   templateId: string
@@ -93,164 +86,88 @@ export interface Ingredient extends BaseEntity {
   defaultRate?: number
   priceUnit?: string
   rateUnit?: string
+  packNetQty?: number
+  packNetUnit?: PackNetUnit
   priceEffectiveDate?: string
   priceSession?: string
   priceHistory?: IngredientPriceRecord[]
 }
 
-/**
- * Resolves the effective price of an ingredient for a given targetDate (YYYY-MM-DD).
- * Finds the latest price entry with effectiveDate <= targetDate.
- * If all entries are after targetDate, takes the earliest recorded entry.
- * If no priceHistory exists, falls back to ingredient.price or 0.
- */
-export function getEffectiveIngredientPrice(
-  ingredient: any,
-  targetDate?: string
-): { 
-  price: number; 
-  unit: string; 
-  effectiveDate: string; 
-  session?: string; 
-  isHistorical: boolean;
-  defaultPrice: number;
-  hasDynamicDateRate: boolean;
-  rateType: "default" | "dynamic";
-} {
-  if (!ingredient) {
-    return { 
-      price: 0, 
-      unit: "Kg", 
-      effectiveDate: targetDate || "", 
-      isHistorical: false,
-      defaultPrice: 0,
-      hasDynamicDateRate: false,
-      rateType: "default"
-    }
-  }
+const PHASE2_CATALOG_COLLECTIONS = new Set([
+  "templates",
+  "brands",
+  "subBrands",
+  "types",
+  "defaults",
+  "gps",
+  "subgps",
+  "typeDefaults",
+  "taxTemplates",
+  "suppliers",
+  "services",
+  "subServices",
+])
 
-  const history = Array.isArray(ingredient.priceHistory) ? [...ingredient.priceHistory] : []
-  const defaultUnit = ingredient.priceUnit || ingredient.rateUnit || ingredient.u1 || "Kg"
-  const defaultPrice = Number(
-    ingredient.price ??
-    ingredient.rate ??
-    ingredient.cost ??
-    ingredient.currentRate ??
-    ingredient.currentPrice ??
-    ingredient.defaultRate ??
-    ingredient.unitPrice ??
-    ingredient.mrp ??
-    0
-  ) || 0
+const PHASE3_SQL_COLLECTIONS = new Set([
+  "companies",
+  "vendors",
+  "buildings",
+  "holidays",
+  "mealPlans",
+  "subMealPlans",
+  "structureAssignments",
+  "mealPlanStructureAssignments",
+  "menuItems",
+  "vendorContracts",
+  "categories",
+])
 
-  if (history.length === 0) {
-    return {
-      price: defaultPrice,
-      unit: defaultUnit,
-      effectiveDate: targetDate || "",
-      isHistorical: false,
-      defaultPrice,
-      hasDynamicDateRate: false,
-      rateType: "default"
-    }
-  }
+const PHASE4_SQL_COLLECTIONS = new Set([
+  "employees",
+  "attendance_sessions",
+  "attendance_policies",
+])
 
-  // Sort history chronologically: ascending by effectiveDate
-  history.sort((a, b) => (a.effectiveDate || "").localeCompare(b.effectiveDate || ""))
-
-  if (!targetDate) {
-    // If no targetDate provided, return the latest entry in history as active dynamic rate
-    const latest = history[history.length - 1]
-    const hasDynamic = history.length > 0 && Number(latest.price) > 0
-    return {
-      price: hasDynamic ? (Number(latest.price) || defaultPrice) : defaultPrice,
-      unit: latest.unit || defaultUnit,
-      effectiveDate: latest.effectiveDate || "",
-      session: latest.session,
-      isHistorical: false,
-      defaultPrice,
-      hasDynamicDateRate: hasDynamic,
-      rateType: hasDynamic ? "dynamic" : "default"
-    }
-  }
-
-  // Find all entries where effectiveDate <= targetDate
-  const validEntries = history.filter(h => h.effectiveDate && h.effectiveDate <= targetDate)
-
-  if (validEntries.length > 0) {
-    const matched = validEntries[validEntries.length - 1]
-    return {
-      price: Number(matched.price) || defaultPrice,
-      unit: matched.unit || defaultUnit,
-      effectiveDate: matched.effectiveDate,
-      session: matched.session,
-      isHistorical: true,
-      defaultPrice,
-      hasDynamicDateRate: true,
-      rateType: "dynamic"
-    }
-  }
-
-  // If all entries are AFTER targetDate, fallback to base static default price if present
-  if (defaultPrice > 0) {
-    return {
-      price: defaultPrice,
-      unit: defaultUnit,
-      effectiveDate: ingredient.priceEffectiveDate || history[0]?.effectiveDate || "",
-      session: "Default Base Rate",
-      isHistorical: true,
-      defaultPrice,
-      hasDynamicDateRate: false,
-      rateType: "default"
-    }
-  }
-
-  const earliest = history[0]
-  return {
-    price: Number(earliest.price) || 0,
-    unit: earliest.unit || defaultUnit,
-    effectiveDate: earliest.effectiveDate || "",
-    session: earliest.session,
-    isHistorical: true,
-    defaultPrice,
-    hasDynamicDateRate: true,
-    rateType: "dynamic"
-  }
+function getPhase2SqlEndpoint(collectionName: string): string | null {
+  if (collectionName === "ingredients") return "/api/v1/erp/legacy/ingredients"
+  if (PHASE2_CATALOG_COLLECTIONS.has(collectionName)) return `/api/v1/erp/legacy/catalog/${collectionName}`
+  return null
 }
 
-/**
- * Calculates line cost taking unit differences (e.g. Grams vs Kg, ml vs Ltr) into account.
- */
-export function calculateIngredientCost(
-  qty: number,
-  qtyUnit: string,
-  pricePerUnit: number,
-  priceUnit: string
-): number {
-  if (!qty || !pricePerUnit) return 0
-  const qUnit = (qtyUnit || "").toLowerCase().trim()
-  const pUnit = (priceUnit || "").toLowerCase().trim()
+function isPhase3SqlCollection(collectionName: string): boolean {
+  return PHASE3_SQL_COLLECTIONS.has(collectionName)
+}
 
-  if (qUnit === pUnit) {
-    return qty * pricePerUnit
+function isPhase4SqlCollection(collectionName: string): boolean {
+  return PHASE4_SQL_COLLECTIONS.has(collectionName)
+}
+
+function matchesFilter(item: Record<string, any>, field: string, operator: string, value: any): boolean {
+  const actual = field.split(".").reduce<any>((acc, key) => (acc != null ? acc[key] : undefined), item)
+  switch (operator) {
+    case "==":
+      return actual === value
+    case "!=":
+      return actual !== value
+    case "in":
+      return Array.isArray(value) && value.includes(actual)
+    case "not-in":
+      return Array.isArray(value) && !value.includes(actual)
+    case "array-contains":
+      return Array.isArray(actual) && actual.includes(value)
+    case "array-contains-any":
+      return Array.isArray(actual) && Array.isArray(value) && value.some((v) => actual.includes(v))
+    case ">":
+      return actual > value
+    case ">=":
+      return actual >= value
+    case "<":
+      return actual < value
+    case "<=":
+      return actual <= value
+    default:
+      return true
   }
-
-  // Recipe in Grams/gm/g, price in Kg
-  if ((qUnit === "g" || qUnit === "gm" || qUnit === "grams") && (pUnit === "kg" || pUnit === "kgs" || pUnit === "kilogram")) {
-    return (qty / 1000) * pricePerUnit
-  }
-
-  // Recipe in Kg, price in gm
-  if ((qUnit === "kg" || qUnit === "kgs") && (pUnit === "g" || pUnit === "gm")) {
-    return qty * 1000 * pricePerUnit
-  }
-
-  // Recipe in ml, price in Ltr
-  if ((qUnit === "ml" || qUnit === "milliliter") && (pUnit === "ltr" || pUnit === "l" || pUnit === "liter")) {
-    return (qty / 1000) * pricePerUnit
-  }
-
-  return qty * pricePerUnit
 }
 
 // Generic CRUD operations
@@ -258,6 +175,21 @@ export class FirestoreService<T extends BaseEntity> {
   constructor(private collectionName: string) {}
 
   async getAll(): Promise<T[]> {
+    if (isPhase3SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase3GetDocs<T>(this.collectionName)
+    }
+    if (isPhase4SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase4GetDocs<T>(this.collectionName)
+    }
+    const sqlPath = getPhase2SqlEndpoint(this.collectionName)
+    if (sqlPath && typeof window !== "undefined") {
+      try {
+        const res = await legacyIamFetch<{ items: T[] }>(sqlPath)
+        return Array.isArray(res?.items) ? res.items : []
+      } catch (err) {
+        console.warn(`[Phase2 SQL] Falling back to Firestore for ${this.collectionName}.getAll():`, err)
+      }
+    }
     const q = query(collection(db, this.collectionName), orderBy("createdAt", "desc"))
     const querySnapshot = await getDocs(q)
     return querySnapshot.docs.map(
@@ -270,6 +202,27 @@ export class FirestoreService<T extends BaseEntity> {
   }
 
   async add(data: Omit<T, "id" | "createdAt" | "updatedAt">): Promise<string> {
+    if (isPhase3SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase3AddDoc(this.collectionName, data as Record<string, any>)
+    }
+    if (isPhase4SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase4AddDoc(this.collectionName, data as Record<string, any>)
+    }
+    const sqlPath = getPhase2SqlEndpoint(this.collectionName)
+    if (sqlPath && typeof window !== "undefined") {
+      const res = await legacyIamFetch<{ id: string }>(sqlPath, {
+        method: "POST",
+        body: JSON.stringify(data),
+      })
+      await bestEffortMirror(() =>
+        setDoc(doc(db, this.collectionName, res.id), {
+          ...data,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        })
+      )
+      return res.id
+    }
     requireAuth() // Security: ensure user is authenticated before write
     const docRef = await addDoc(collection(db, this.collectionName), {
       ...data,
@@ -280,6 +233,26 @@ export class FirestoreService<T extends BaseEntity> {
   }
 
   async update(id: string, data: Partial<Omit<T, "id" | "createdAt">>): Promise<void> {
+    if (isPhase3SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase3UpdateDoc(this.collectionName, id, data as Record<string, any>)
+    }
+    if (isPhase4SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase4UpdateDoc(this.collectionName, id, data as Record<string, any>)
+    }
+    const sqlPath = getPhase2SqlEndpoint(this.collectionName)
+    if (sqlPath && typeof window !== "undefined") {
+      await legacyIamFetch(`${sqlPath}/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(data),
+      })
+      await bestEffortMirror(() =>
+        updateDoc(doc(db, this.collectionName, id), {
+          ...data,
+          updatedAt: Timestamp.now(),
+        })
+      )
+      return
+    }
     requireAuth() // Security: ensure user is authenticated before write
     const docRef = doc(db, this.collectionName, id)
     await updateDoc(docRef, {
@@ -289,12 +262,35 @@ export class FirestoreService<T extends BaseEntity> {
   }
 
   async delete(id: string): Promise<void> {
+    if (isPhase3SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase3DeleteDoc(this.collectionName, id)
+    }
+    if (isPhase4SqlCollection(this.collectionName) && typeof window !== "undefined") {
+      return phase4DeleteDoc(this.collectionName, id)
+    }
+    const sqlPath = getPhase2SqlEndpoint(this.collectionName)
+    if (sqlPath && typeof window !== "undefined") {
+      await legacyIamFetch(`${sqlPath}/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      })
+      await bestEffortMirror(() => deleteDoc(doc(db, this.collectionName, id)))
+      return
+    }
     requireAuth() // Security: ensure user is authenticated before write
     const docRef = doc(db, this.collectionName, id)
     await deleteDoc(docRef)
   }
 
   async getWhere(field: string, operator: any, value: any): Promise<T[]> {
+    const sqlPath = getPhase2SqlEndpoint(this.collectionName)
+    if ((sqlPath || isPhase3SqlCollection(this.collectionName) || isPhase4SqlCollection(this.collectionName)) && typeof window !== "undefined") {
+      try {
+        const all = await this.getAll()
+        return all.filter((item) => matchesFilter(item as any, field, String(operator), value))
+      } catch {
+        // Fallback below
+      }
+    }
     const q = query(
       collection(db, this.collectionName), 
       where(field, operator, value),
@@ -311,6 +307,15 @@ export class FirestoreService<T extends BaseEntity> {
   }
 
   async getMany(filters: { field: string; operator: any; value: any }[]): Promise<T[]> {
+    const sqlPath = getPhase2SqlEndpoint(this.collectionName)
+    if ((sqlPath || isPhase3SqlCollection(this.collectionName) || isPhase4SqlCollection(this.collectionName)) && typeof window !== "undefined") {
+      try {
+        const all = await this.getAll()
+        return all.filter((item) => filters.every((f) => matchesFilter(item as any, f.field, String(f.operator), f.value)))
+      } catch {
+        // Fallback below
+      }
+    }
     let q = query(collection(db, this.collectionName))
     filters.forEach(f => {
       q = query(q, where(f.field, f.operator, f.value))

@@ -13,21 +13,33 @@ import {
   SmtpConfig,
   DEFAULT_ATTENDANCE_SMTP_CONFIG,
 } from "@/lib/attendance-email"
+import {
+  systemCreatePhase4Doc,
+  systemGetPhase4Setting,
+  systemListLegacyFeedbackRecipients,
+} from "@/src/modules/workforce/legacy-phase4.service"
 
 export const runtime = "nodejs"
 
 async function loadSmtpConfig(): Promise<SmtpConfig> {
   try {
-    const docRef = doc(db, "settings", "attendance_email_settings")
-    const snap = await getDoc(docRef)
-    if (snap.exists()) {
-      const data = snap.data()
+    let data: any = null
+    try {
+      data = await systemGetPhase4Setting("attendance_email_settings")
+    } catch (sqlErr) {
+      console.warn("[Phase4 SQL] feedback shoot-mail SMTP fallback:", sqlErr)
+    }
+    if (!data) {
+      const snap = await getDoc(doc(db, "settings", "attendance_email_settings"))
+      if (snap.exists()) data = snap.data()
+    }
+    if (data) {
       return {
         host: data.smtpHost || DEFAULT_ATTENDANCE_SMTP_CONFIG.host,
         port: Number(data.smtpPort) || DEFAULT_ATTENDANCE_SMTP_CONFIG.port,
         secure: data.smtpSecure !== undefined ? Boolean(data.smtpSecure) : DEFAULT_ATTENDANCE_SMTP_CONFIG.secure,
         user: data.smtpUser || DEFAULT_ATTENDANCE_SMTP_CONFIG.user,
-        pass: (data.smtpPass && data.smtpPass !== "ItCookhouse@!@#123") ? data.smtpPass : DEFAULT_ATTENDANCE_SMTP_CONFIG.pass,
+        pass: data.smtpPass || process.env.ATTENDANCE_SMTP_PASS || DEFAULT_ATTENDANCE_SMTP_CONFIG.pass,
         fromName: data.fromName || DEFAULT_ATTENDANCE_SMTP_CONFIG.fromName,
         fromEmail: data.fromEmail || DEFAULT_ATTENDANCE_SMTP_CONFIG.fromEmail,
         to: data.toEmails || DEFAULT_ATTENDANCE_SMTP_CONFIG.to,
@@ -89,13 +101,22 @@ export async function POST(req: NextRequest) {
     // 1. Load SMTP configuration
     const smtpConfig = await loadSmtpConfig()
 
-    // 2. Fetch Users and find Department Recipients
-    const usersSnap = await getDocs(collection(db, "users"))
+    // 2. Fetch Users and find Department Recipients (Cloud SQL primary, Firestore fallback)
+    let rawUsers: any[] = []
+    try {
+      rawUsers = await systemListLegacyFeedbackRecipients()
+    } catch (sqlUsersErr) {
+      console.warn("[Phase4 SQL] feedback recipients fallback to Firestore:", sqlUsersErr)
+    }
+    if (rawUsers.length === 0) {
+      const usersSnap = await getDocs(collection(db, "users"))
+      rawUsers = usersSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }))
+    }
+
     const recipientEmails = new Set<string>()
     const matchedUsers: { id: string; name: string; email: string; departments: string[] }[] = []
 
-    usersSnap.docs.forEach((docSnap) => {
-      const u = docSnap.data()
+    rawUsers.forEach((u) => {
       if (u.status === "inactive") return
       if (!u.email || !u.email.includes("@")) return
 
@@ -125,7 +146,7 @@ export async function POST(req: NextRequest) {
       if (receiveEmails && deptMatches) {
         recipientEmails.add(u.email.trim())
         matchedUsers.push({
-          id: docSnap.id,
+          id: u.id,
           name: u.name || "Manager",
           email: u.email.trim(),
           departments: userDepartments,
@@ -314,9 +335,9 @@ ${description || title || "No additional written description."}
       html: htmlContent,
     })
 
-    // Log to Firestore
+    // Log to Cloud SQL + best-effort Firestore mirror
     try {
-      await addDoc(collection(db, "feedbackEmailLogs"), {
+      const logPayload = {
         ticketId,
         category,
         companyId,
@@ -325,9 +346,14 @@ ${description || title || "No additional written description."}
         usedFallback,
         matchedUsersCount: matchedUsers.length,
         messageId: sendResult.messageId,
-        timestamp: serverTimestamp(),
+        timestamp: new Date().toISOString(),
         status: "success",
-      })
+      }
+      await systemCreatePhase4Doc("feedbackEmailLogs", logPayload)
+      await addDoc(collection(db, "feedbackEmailLogs"), {
+        ...logPayload,
+        timestamp: serverTimestamp(),
+      }).catch(() => {})
     } catch (logErr) {
       console.warn("Could not record feedbackEmailLogs:", logErr)
     }

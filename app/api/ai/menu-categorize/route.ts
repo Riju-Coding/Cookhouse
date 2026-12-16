@@ -1,7 +1,9 @@
+import type { NextRequest } from "next/server"
 import OpenAI from "openai"
-import { doc, updateDoc, serverTimestamp, writeBatch } from "firebase/firestore"
+import { doc, serverTimestamp, writeBatch } from "firebase/firestore"
 import { db } from "@/lib/firebase"
-import { menuItemsService } from "@/lib/services"
+import { resolveLegacyCaller } from "@/src/core/iam/legacy-iam.service"
+import { commitPhase3Batch } from "@/src/modules/client-meal/legacy-phase3.service"
 
 export const runtime = "nodejs"
 
@@ -129,30 +131,50 @@ async function classifyBatch(
   return results
 }
 
-async function saveTags(results: AiTagResult[]): Promise<number> {
-  const chunks = chunk(results, 400) // Firestore batch limit is 500
-  let saved = 0
+async function saveTags(caller: Awaited<ReturnType<typeof resolveLegacyCaller>>, results: AiTagResult[]): Promise<number> {
+  if (!results.length) return 0
+  const nowIso = new Date().toISOString()
 
-  for (const batch_items of chunks) {
-    const batch = writeBatch(db)
-    for (const result of batch_items) {
-      const docRef = doc(db, "menuItems", result.menuItemId)
-      batch.update(docRef, {
+  await commitPhase3Batch(
+    caller,
+    results.map((result) => ({
+      op: "update" as const,
+      collection: "menuItems",
+      id: result.menuItemId,
+      data: {
         aiTags: {
           ...result.tags,
-          updatedAt: serverTimestamp(),
+          updatedAt: nowIso,
         },
-        updatedAt: serverTimestamp(),
-      })
+      },
+    }))
+  )
+
+  try {
+    const chunks = chunk(results, 400) // Firestore batch limit is 500
+    for (const batch_items of chunks) {
+      const batch = writeBatch(db)
+      for (const result of batch_items) {
+        const docRef = doc(db, "menuItems", result.menuItemId)
+        batch.update(docRef, {
+          aiTags: {
+            ...result.tags,
+            updatedAt: serverTimestamp(),
+          },
+          updatedAt: serverTimestamp(),
+        })
+      }
+      await batch.commit()
     }
-    await batch.commit()
-    saved += batch_items.length
+  } catch {
+    // Best-effort Firestore mirror
   }
 
-  return saved
+  return results.length
 }
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  const caller = await resolveLegacyCaller(req, { requireCsrfOnCookieWrite: false })
   const body = await req.json().catch(() => null)
 
   const apiKey =
@@ -198,8 +220,8 @@ export async function POST(req: Request) {
       }
     }
 
-    // Save to Firestore
-    const savedCount = await saveTags(allResults)
+    // Save to Cloud SQL + mirror to Firestore
+    const savedCount = await saveTags(caller, allResults)
 
     return Response.json({
       ok: true,

@@ -4,8 +4,7 @@ import type React from "react"
 
 import { useState, useEffect } from "react"
 import { useRouter } from "next/navigation"
-import { doc, getDoc, setDoc, updateDoc, collection } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3GetDoc, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -38,9 +37,8 @@ export default function CombinedMenuEditForm({ menuId }: MenuEditFormProps) {
     if (!menuId) return
     try {
       setLoading(true)
-      const docSnap = await getDoc(doc(db, "combinedMenus", menuId))
-      if (docSnap.exists()) {
-        const data = docSnap.data()
+      const data = await phase3GetDoc<any>("combinedMenus", menuId)
+      if (data) {
         setFormData({
           name: data.name || "",
           description: data.description || "",
@@ -65,13 +63,9 @@ export default function CombinedMenuEditForm({ menuId }: MenuEditFormProps) {
       }
 
       if (menuId && menuId !== "new") {
-        await updateDoc(doc(db, "combinedMenus", menuId), menuData)
+        await phase3UpdateDoc("combinedMenus", menuId, menuData)
       } else {
-        const newDocRef = doc(collection(db, "combinedMenus"))
-        await setDoc(newDocRef, {
-          ...menuData,
-          createdAt: new Date().toISOString(),
-        })
+        await phase3AddDoc("combinedMenus", menuData)
       }
 
       router.push("/combined-menus")

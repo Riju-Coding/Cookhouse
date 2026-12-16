@@ -4,8 +4,7 @@ import type React from "react"
 
 import { useState, useEffect } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
-import { doc, getDoc, setDoc, updateDoc, collection, getDocs } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3GetDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -51,19 +50,12 @@ export default function CompanyMenuEditForm({ menuId }: MenuEditFormProps) {
 
   const loadSelectData = async () => {
     try {
-      const companiesSnap = await getDocs(collection(db, "companies"))
-      const companiesData = companiesSnap.docs.map((doc) => ({
-        id: doc.id,
-        name: doc.data().name,
-      })) as Company[]
-      setCompanies(companiesData)
-
-      const menusSnap = await getDocs(collection(db, "combinedMenus"))
-      const menusData = menusSnap.docs.map((doc) => ({
-        id: doc.id,
-        name: doc.data().name,
-      })) as CombinedMenu[]
-      setCombinedMenus(menusData)
+      const [companiesRaw, menusRaw] = await Promise.all([
+        phase3GetDocs<any>("companies"),
+        phase3GetDocs<any>("combinedMenus"),
+      ])
+      setCompanies(companiesRaw.map((c) => ({ id: c.id, name: c.name })) as Company[])
+      setCombinedMenus(menusRaw.map((m) => ({ id: m.id, name: m.name })) as CombinedMenu[])
     } catch (error) {
       console.error("Error loading select data:", error)
     }
@@ -73,9 +65,8 @@ export default function CompanyMenuEditForm({ menuId }: MenuEditFormProps) {
     if (!menuId) return
     try {
       setLoading(true)
-      const docSnap = await getDoc(doc(db, "companyMenus", menuId))
-      if (docSnap.exists()) {
-        const data = docSnap.data()
+      const data = await phase3GetDoc<any>("companyMenus", menuId)
+      if (data) {
         setFormData({
           companyId: data.companyId || "",
           menuId: data.menuId || "",
@@ -112,13 +103,9 @@ export default function CompanyMenuEditForm({ menuId }: MenuEditFormProps) {
       }
 
       if (menuId && menuId !== "new") {
-        await updateDoc(doc(db, "companyMenus", menuId), menuData)
+        await phase3UpdateDoc("companyMenus", menuId, menuData)
       } else {
-        const newDocRef = doc(collection(db, "companyMenus"))
-        await setDoc(newDocRef, {
-          ...menuData,
-          createdAt: new Date().toISOString(),
-        })
+        await phase3AddDoc("companyMenus", menuData)
       }
 
       router.push("/company-menus")

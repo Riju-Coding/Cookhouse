@@ -1,19 +1,8 @@
 "use client"
 
 import React, { useState, useEffect, useMemo, useCallback } from "react"
-import { db } from "@/lib/firebase"
-import {
-  collection,
-  getDocs,
-  query,
-  where,
-  orderBy,
-  limit,
-  Timestamp,
-  updateDoc,
-  doc,
-  serverTimestamp,
-} from "firebase/firestore"
+import { phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
+import { phase4GetDocs } from "@/lib/legacy-phase4-client"
 import { toast } from "@/hooks/use-toast"
 import {
   MapPin, Users, Clock, TrendingUp, AlertTriangle,
@@ -265,17 +254,15 @@ function CafeteriaLocationModal({
     setSaving(true)
     try {
       // Update the cafeteria document with geo data
-      // Note: Firestore collection is spelled "cafetarias" as per existing code
-      await updateDoc(doc(db, "cafetarias", selectedCafeteriaId), {
+      await phase3UpdateDoc("cafetarias", selectedCafeteriaId, {
         latitude: location.lat,
         longitude: location.lng,
         radius,
         address: location.address || "",
         shiftStart,
         shiftEnd,
-        geoSetAt: serverTimestamp(),
+        geoSetAt: new Date().toISOString(),
         geoSetBy: "admin", // TODO: replace with actual user ID from auth context
-        updatedAt: serverTimestamp(),
       })
 
       toast({
@@ -479,38 +466,22 @@ export default function AttendanceAdminPage() {
   const fetchAll = useCallback(async () => {
     setLoading(true)
     try {
-      // Load companies
-      const cSnap = await getDocs(collection(db, "companies"))
-      const companiesData = cSnap.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      })) as Company[]
+      const [companiesData, buildingsData, cafeteriasData, recordsData] = await Promise.all([
+        phase3GetDocs<Company>("companies"),
+        phase3GetDocs<Building>("buildings"),
+        phase3GetDocs<Cafeteria>("cafetarias"),
+        phase4GetDocs<AttendanceRecord>(
+          "attendance",
+          undefined,
+          { field: "timestamp", dir: "desc" },
+          { limit: 500 }
+        ),
+      ])
+
       setCompanies(companiesData)
-
-      // Load buildings
-      const bSnap = await getDocs(collection(db, "buildings"))
-      setBuildings(
-        bSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Building[]
-      )
-
-      // Load cafeterias (from the "cafetarias" collection — existing spelling)
-      const cafSnap = await getDocs(collection(db, "cafetarias"))
-      setCafeterias(
-        cafSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Cafeteria[]
-      )
-
-      // Load recent attendance records (sorted by timestamp descending)
-      // Note: We fetch recent records and perform filtering client-side
-      // to avoid Firestore composite index errors on compound queries.
-      const rSnap = await getDocs(
-        query(collection(db, "attendance"), orderBy("timestamp", "desc"), limit(500))
-      )
-      setRecords(
-        rSnap.docs.map((d) => ({
-          id: d.id,
-          ...d.data(),
-        })) as AttendanceRecord[]
-      )
+      setBuildings(buildingsData)
+      setCafeterias(cafeteriasData)
+      setRecords(recordsData)
     } catch (e: any) {
       console.error("Failed to fetch attendance data:", e)
       toast({

@@ -3,8 +3,10 @@
 
 import { useEffect, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
-import { db } from "@/lib/firebase";
-import { collection, query, where, getDocs, Timestamp, onSnapshot } from "firebase/firestore";
+import { legacyIamFetch } from "@/lib/legacy-iam-client";
+import { phase3GetDocs } from "@/lib/legacy-phase3-client";
+import { phase4GetDocs } from "@/lib/legacy-phase4-client";
+import { subscribeSseTopics } from "@/lib/realtime-sse-client";
 import { ticketService } from "@/lib/firestore/ticketService";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ShieldAlert, ShieldCheck, Clock, Users, AlertTriangle, FileText, CheckCircle2, Ticket } from "lucide-react";
@@ -30,90 +32,46 @@ export function CompanyAdminDashboard({ companyIdOverride }: { companyIdOverride
     const targetCompanyId = companyIdOverride || userProfile?.companyIds?.[0];
     if (!targetCompanyId) return;
 
-    let unsubscribeCafeterias: () => void;
-    let unsubscribeUsers: () => void;
-    let unsubscribeSessions: () => void;
+    let active = true;
 
-    const setupListeners = async () => {
+    const loadDashboardData = async () => {
       try {
-        setLoading(true);
-
-        // 1. Listen to Expected Manpower from Cafeterias (Filter by vendorId in memory to avoid missing index errors)
-        const cafeteriasQuery = query(collection(db, 'cafetarias'), where('companyId', '==', targetCompanyId));
-          
-        unsubscribeCafeterias = onSnapshot(cafeteriasQuery, (snap) => {
-          let totalExpected = 0;
-          snap.forEach(doc => {
-            const data = doc.data();
-            // In-memory filter if restricted to a specific vendor
-            if (userProfile?.vendorId && data.vendorId !== userProfile.vendorId) return;
-
-            if (data.expectedManpower) {
-              totalExpected += Number(data.expectedManpower);
-            }
-          });
-          setExpectedManpower(totalExpected);
-        }, (error) => {
-          console.error("Cafeterias snapshot error:", error);
+        // 1. Expected Manpower from Cafeterias
+        const cafes = await phase3GetDocs<any>("cafetarias", [
+          { field: "companyId", operator: "==", value: targetCompanyId },
+        ]);
+        let totalExpected = 0;
+        cafes.forEach((data) => {
+          if (userProfile?.vendorId && data.vendorId !== userProfile.vendorId) return;
+          if (data.expectedManpower) totalExpected += Number(data.expectedManpower);
         });
+        if (active) setExpectedManpower(totalExpected);
 
-        // 2. Listen to Vendor Staff assigned to this company (Filter by userType and vendorId in memory)
-        const staffQuery = query(
-          collection(db, 'users'), 
-          where('companyIds', 'array-contains', targetCompanyId)
+        // 2. Vendor Staff assigned to this company
+        const usersRes = await legacyIamFetch<{ users: any[] }>(
+          `/api/v1/iam/legacy/users?companyId=${encodeURIComponent(targetCompanyId)}`
         );
-        
-        unsubscribeUsers = onSnapshot(staffQuery, (snap) => {
-          let staffList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-          
-          // In-memory filter for vendor_staff
-          staffList = staffList.filter((staff: any) => staff.userType === 'vendor_staff');
-          
-          // In-memory filter if restricted to a specific vendor
-          if (userProfile?.vendorId) {
-            staffList = staffList.filter((staff: any) => staff.vendorId === userProfile.vendorId);
-          }
-          
-          setVendorStaff(staffList);
+        let staffList = (usersRes?.users || []).filter((staff: any) => staff.userType === 'vendor_staff');
+        if (userProfile?.vendorId) {
+          staffList = staffList.filter((staff: any) => staff.vendorId === userProfile.vendorId);
+        }
+        if (active) setVendorStaff(staffList);
 
-          // 3. Re-calculate Active Manpower when staff list changes
-          fetchActiveSessions(staffList);
-        }, (error) => {
-          console.error("Users snapshot error:", error);
+        if (staffList.length === 0) {
+          if (active) setActiveManpower(0);
+          return;
+        }
+
+        // 3. Active Manpower from today's attendance records
+        const startOfDay = new Date();
+        startOfDay.setHours(0, 0, 0, 0);
+        const attDocs = await phase4GetDocs<any>("attendance", undefined, undefined, {
+          sinceIso: startOfDay.toISOString(),
         });
 
-      } catch (err) {
-        console.error("Error setting up company dashboard listeners:", err);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    const fetchActiveSessions = async (staffList: any[]) => {
-      if (staffList.length === 0) {
-        setActiveManpower(0);
-        return;
-      }
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
-
-      const attendanceQuery = query(
-        collection(db, 'attendance'),
-        where('timestamp', '>=', Timestamp.fromDate(startOfDay))
-      );
-      
-      // Clear previous session listener if exists
-      if (unsubscribeSessions) unsubscribeSessions();
-
-      // Real-time listener for attendance today
-      unsubscribeSessions = onSnapshot(attendanceQuery, (snap) => {
-        // Group records by userId to find their latest status
-        const latestUserStatus = new Map<string, { status: string, timestamp: number, companyId: string }>();
-        
-        snap.forEach(doc => {
-          const data = doc.data();
+        const latestUserStatus = new Map<string, { status: string; timestamp: number; companyId: string }>();
+        attDocs.forEach((data) => {
           const userId = data.userId;
-          
           let currentTimestamp = 0;
           if (data.timestamp) {
             if (typeof data.timestamp.toMillis === 'function') currentTimestamp = data.timestamp.toMillis();
@@ -121,44 +79,42 @@ export function CompanyAdminDashboard({ companyIdOverride }: { companyIdOverride
             else if (data.timestamp instanceof Date) currentTimestamp = data.timestamp.getTime();
             else currentTimestamp = new Date(data.timestamp).getTime();
           }
-          
           if (!latestUserStatus.has(userId) || currentTimestamp > latestUserStatus.get(userId)!.timestamp) {
-            latestUserStatus.set(userId, { 
-              status: data.status, 
+            latestUserStatus.set(userId, {
+              status: data.status,
               timestamp: currentTimestamp,
-              companyId: data.companyId 
+              companyId: data.companyId,
             });
           }
         });
 
-        // Count how many staff members are currently 'IN' for this company
         let activeCount = 0;
-        
         latestUserStatus.forEach((userStatus, userId) => {
           if (userStatus.status !== 'IN') return;
           if (userStatus.companyId !== targetCompanyId) return;
-          
-          // If the admin is restricted to a vendor, we MUST verify the user belongs to that vendor
           if (userProfile?.vendorId) {
-            const isVendorStaff = staffList.some(s => s.id === userId && s.vendorId === userProfile.vendorId);
+            const isVendorStaff = staffList.some((s) => s.id === userId && s.vendorId === userProfile.vendorId);
             if (!isVendorStaff) return;
           }
-          
           activeCount++;
         });
-        
-        setActiveManpower(activeCount);
-      }, (error) => {
-        console.error("Attendance snapshot error:", error);
-      });
+        if (active) setActiveManpower(activeCount);
+      } catch (err) {
+        console.error("Error loading company dashboard data:", err);
+      } finally {
+        if (active) setLoading(false);
+      }
     };
 
-    setupListeners();
+    setLoading(true);
+    loadDashboardData();
+    const unsubSse = subscribeSseTopics(["attendance", "session"], loadDashboardData);
+    const timer = setInterval(loadDashboardData, 60000);
 
     return () => {
-      if (unsubscribeCafeterias) unsubscribeCafeterias();
-      if (unsubscribeUsers) unsubscribeUsers();
-      if (unsubscribeSessions) unsubscribeSessions();
+      active = false;
+      unsubSse();
+      clearInterval(timer);
     };
   }, [userProfile, companyIdOverride]);
 

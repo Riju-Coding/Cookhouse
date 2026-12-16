@@ -51,8 +51,10 @@ import {
   ArrowRight,
   SlidersHorizontal
 } from "lucide-react"
-import { collection, getDocs, query, orderBy, doc, updateDoc, serverTimestamp, writeBatch } from "firebase/firestore"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
+import { collection, doc, getDocs, orderBy, query, serverTimestamp, updateDoc, writeBatch } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { bestEffortMirror, legacyIamFetch } from "@/lib/legacy-iam-client"
 import { ingredientsService, templatesService, type Ingredient, type Template } from "@/lib/firestore"
 import { toast } from "@/hooks/use-toast"
 
@@ -248,12 +250,18 @@ export default function RecipeMasterPage() {
   const loadRecipes = async () => {
     try {
       setLoading(true)
-      const q = query(collection(db, "recipeMaster"), orderBy("name"))
-      const snapshot = await getDocs(q)
-      const data = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      } as RecipeMasterItem))
+      let data: RecipeMasterItem[] = []
+      try {
+        const res = await legacyIamFetch<{ items: RecipeMasterItem[] }>("/api/v1/erp/legacy/recipes?source=recipeMaster")
+        data = Array.isArray(res?.items) ? res.items : []
+      } catch {
+        const q = query(collection(db, "recipeMaster"), orderBy("name"))
+        const snapshot = await getDocs(q)
+        data = snapshot.docs.map((d: any) => ({
+          id: d.id,
+          ...d.data()
+        } as RecipeMasterItem))
+      }
       setRecipes(data)
     } catch (err) {
       console.error("Error loading recipes:", err)
@@ -406,11 +414,11 @@ export default function RecipeMasterPage() {
     if (menuItemsList.length === 0) {
       setLoadingMenuItems(true)
       try {
-        const snap = await getDocs(collection(db, "menuItems"))
-        const items = snap.docs.map(d => ({
+        const docs = await phase3GetDocs<any>("menuItems")
+        const items = docs.map(d => ({
           id: d.id,
-          name: (d.data().name || "") as string,
-          category: (d.data().category || "") as string,
+          name: (d.name || "") as string,
+          category: (d.category || "") as string,
         }))
         setMenuItemsList(items)
       } catch (e) {
@@ -439,11 +447,21 @@ export default function RecipeMasterPage() {
     if (!recipeToLink || !selectedMenuItem) return
     setIsSavingLink(true)
     try {
-      const ref = doc(db, "recipeMaster", recipeToLink.id)
-      await updateDoc(ref, {
-        menuItemId: selectedMenuItem.id,
-        menuItemName: selectedMenuItem.name,
-        updatedAt: serverTimestamp(),
+      await legacyIamFetch(`/api/v1/erp/legacy/recipes/${encodeURIComponent(recipeToLink.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          sourceCollection: "recipeMaster",
+          menuItemId: selectedMenuItem.id,
+          menuItemName: selectedMenuItem.name,
+        }),
+      })
+      await bestEffortMirror(async () => {
+        const ref = doc(db, "recipeMaster", recipeToLink.id)
+        await updateDoc(ref, {
+          menuItemId: selectedMenuItem.id,
+          menuItemName: selectedMenuItem.name,
+          updatedAt: serverTimestamp(),
+        })
       })
 
       // Update in state
@@ -505,14 +523,11 @@ export default function RecipeMasterPage() {
           : (selectedRecipe ? [selectedRecipe] : [])
 
         if (targetRecipes.length > 0) {
-          // Batch updates in chunks of 400 (under Firestore's 500-op limit)
-          const CHUNK_SIZE = 400
-          for (let i = 0; i < targetRecipes.length; i += CHUNK_SIZE) {
-            const chunk = targetRecipes.slice(i, i + CHUNK_SIZE)
-            const batch = writeBatch(db)
-
-            chunk.forEach(r => {
-              const newIngs = r.ingredients.map(ing => {
+          const sqlUpdates = targetRecipes.map(r => ({
+            id: r.id,
+            sourceCollection: "recipeMaster" as const,
+            data: {
+              ingredients: r.ingredients.map(ing => {
                 if (isMatchingIngredient(ing)) {
                   return {
                     ...ing,
@@ -525,16 +540,46 @@ export default function RecipeMasterPage() {
                   }
                 }
                 return ing
-              })
-              const ref = doc(db, "recipeMaster", r.id)
-              batch.update(ref, {
-                ingredients: newIngs,
-                updatedAt: serverTimestamp(),
-              })
-            })
+              }),
+            },
+          }))
 
-            await batch.commit()
-          }
+          await legacyIamFetch("/api/v1/erp/legacy/recipes", {
+            method: "PATCH",
+            body: JSON.stringify({ updates: sqlUpdates }),
+          })
+
+          void bestEffortMirror(async () => {
+            const CHUNK_SIZE = 400
+            for (let i = 0; i < targetRecipes.length; i += CHUNK_SIZE) {
+              const chunk = targetRecipes.slice(i, i + CHUNK_SIZE)
+              const batch = writeBatch(db)
+
+              chunk.forEach(r => {
+                const newIngs = r.ingredients.map(ing => {
+                  if (isMatchingIngredient(ing)) {
+                    return {
+                      ...ing,
+                      templateId: selectedMasterItem.templateId,
+                      templateName: selectedMasterItem.templateName,
+                      ingredientId: selectedMasterItem.id,
+                      ingredientName: selectedMasterItem.name,
+                      unit: selectedMasterItem.unit || ing.unit,
+                      confidence: "high" as const,
+                    }
+                  }
+                  return ing
+                })
+                const ref = doc(db, "recipeMaster", r.id)
+                batch.update(ref, {
+                  ingredients: newIngs,
+                  updatedAt: serverTimestamp(),
+                })
+              })
+
+              await batch.commit()
+            }
+          })
 
           // 2. Update local state for all recipes
           setRecipes(prev =>
@@ -614,10 +659,19 @@ export default function RecipeMasterPage() {
           return item
         })
 
-        const recipeRef = doc(db, "recipeMaster", selectedRecipe.id)
-        await updateDoc(recipeRef, {
-          ingredients: updatedIngredients,
-          updatedAt: serverTimestamp(),
+        await legacyIamFetch(`/api/v1/erp/legacy/recipes/${encodeURIComponent(selectedRecipe.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            sourceCollection: "recipeMaster",
+            ingredients: updatedIngredients,
+          }),
+        })
+        await bestEffortMirror(async () => {
+          const recipeRef = doc(db, "recipeMaster", selectedRecipe.id)
+          await updateDoc(recipeRef, {
+            ingredients: updatedIngredients,
+            updatedAt: serverTimestamp(),
+          })
         })
 
         setRecipes(prev =>

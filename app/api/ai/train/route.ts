@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import OpenAI from "openai"
 import { doc, setDoc, serverTimestamp } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { systemSetPhase5Doc } from "@/src/modules/ops/legacy-phase5.service"
 
 export const runtime = "nodejs"
 
@@ -67,16 +68,25 @@ Output ONLY a detailed text summary (the "Training Profile") that can be injecte
     const profileText = completion.choices[0].message.content
     if (!profileText) throw new Error("Empty response from AI")
 
-    // Save to Firestore
+    // Save to Cloud SQL + best-effort Firestore mirror
     const docId = `${serviceId}_${subServiceId}`
-    const docRef = doc(db, "aiTrainingProfiles", docId)
-    
-    await setDoc(docRef, {
-      serviceId,
-      subServiceId,
-      profileText,
-      updatedAt: serverTimestamp()
-    })
+    await systemSetPhase5Doc(
+      "aiTrainingProfiles",
+      docId,
+      { serviceId, subServiceId, profileText },
+      true
+    )
+
+    try {
+      await setDoc(doc(db, "aiTrainingProfiles", docId), {
+        serviceId,
+        subServiceId,
+        profileText,
+        updatedAt: serverTimestamp(),
+      })
+    } catch (fsErr) {
+      console.warn("[Phase5] Best-effort Firestore mirror failed for aiTrainingProfiles:", fsErr)
+    }
 
     return NextResponse.json({ success: true, profileText })
 

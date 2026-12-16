@@ -1,5 +1,7 @@
-import { collection, addDoc, query, where, getDocs, Timestamp, orderBy, limit, doc, getDoc, setDoc, updateDoc, increment } from 'firebase/firestore'
+import { collection, addDoc, Timestamp, doc, getDoc, setDoc, updateDoc, increment } from 'firebase/firestore'
 import { db } from '../firebase'
+import { bestEffortMirror, legacyIamFetch } from '@/lib/legacy-iam-client'
+import { phase5GetDocs, toFirestoreTimestamp } from '@/lib/legacy-phase5-client'
 
 export type BadgeType = 'Gold Star' | 'Fast Solver' | 'Client Favorite' | 'Team Player'
 
@@ -28,59 +30,54 @@ const USER_STATS_COLLECTION = 'user_reward_stats'
 
 export const rewardService = {
   async grantReward(data: Omit<RewardTransaction, 'id' | 'timestamp'>): Promise<string> {
-    const now = Timestamp.now()
-    
-    // 1. Add transaction
-    const docRef = await addDoc(collection(db, REWARDS_COLLECTION), {
-      ...data,
-      timestamp: now
+    const res = await legacyIamFetch<{ rewardId: string }>('/api/v1/phase5/legacy/rewards/grant', {
+      method: 'POST',
+      body: JSON.stringify(data),
     })
 
-    // 2. Update user stats
-    const statsRef = doc(db, USER_STATS_COLLECTION, data.kamId)
-    const statsDoc = await getDoc(statsRef)
-    
-    if (statsDoc.exists()) {
-      const updates: any = {
-        totalPoints: increment(data.points)
+    await bestEffortMirror(async () => {
+      const now = Timestamp.now()
+      await addDoc(collection(db, REWARDS_COLLECTION), { ...data, timestamp: now })
+      const statsRef = doc(db, USER_STATS_COLLECTION, data.kamId)
+      const statsDoc = await getDoc(statsRef)
+      if (statsDoc.exists()) {
+        const updates: any = { totalPoints: increment(data.points) }
+        if (data.badgeType) updates[`badges.${data.badgeType}`] = increment(1)
+        await updateDoc(statsRef, updates)
+      } else {
+        const initialBadges: Record<string, number> = {}
+        if (data.badgeType) initialBadges[data.badgeType] = 1
+        await setDoc(statsRef, {
+          kamId: data.kamId,
+          kamName: data.kamName,
+          totalPoints: data.points,
+          badges: initialBadges,
+        })
       }
-      if (data.badgeType) {
-        updates[`badges.${data.badgeType}`] = increment(1)
-      }
-      await updateDoc(statsRef, updates)
-    } else {
-      const initialBadges: Record<string, number> = {}
-      if (data.badgeType) {
-        initialBadges[data.badgeType] = 1
-      }
-      await setDoc(statsRef, {
-        kamId: data.kamId,
-        kamName: data.kamName,
-        totalPoints: data.points,
-        badges: initialBadges
-      })
-    }
+    })
 
-    return docRef.id
+    return res.rewardId
   },
 
   async getLeaderboard(limitCount = 10): Promise<UserStats[]> {
-    const q = query(
-      collection(db, USER_STATS_COLLECTION),
-      orderBy('totalPoints', 'desc'),
-      limit(limitCount)
+    const items = await phase5GetDocs<UserStats>(
+      USER_STATS_COLLECTION,
+      undefined,
+      { field: 'totalPoints', dir: 'desc' },
+      { limit: limitCount }
     )
-    const snap = await getDocs(q)
-    return snap.docs.map(d => d.data() as UserStats)
+    return items.slice(0, limitCount)
   },
 
   async getKamRewards(kamId: string): Promise<RewardTransaction[]> {
-    const q = query(
-      collection(db, REWARDS_COLLECTION),
-      where('kamId', '==', kamId),
-      orderBy('timestamp', 'desc')
+    const items = await phase5GetDocs<any>(
+      REWARDS_COLLECTION,
+      [{ field: 'kamId', operator: '==', value: kamId }],
+      { field: 'timestamp', dir: 'desc' }
     )
-    const snap = await getDocs(q)
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as RewardTransaction))
-  }
+    return items.map((r) => ({
+      ...r,
+      timestamp: toFirestoreTimestamp(r.timestamp),
+    }))
+  },
 }

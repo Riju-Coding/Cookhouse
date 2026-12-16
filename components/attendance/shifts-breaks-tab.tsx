@@ -6,8 +6,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog"
 import { Clock, Plus, Trash2, Edit2, Settings, ChevronRight } from "lucide-react"
-import { db } from "@/lib/firebase"
-import { doc, updateDoc, serverTimestamp } from "firebase/firestore"
+import { phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { toast } from "@/hooks/use-toast"
 
 export function ShiftsAndBreaksTab({ cafeterias, fetchAll }: { cafeterias: any[], fetchAll: () => void }) {
@@ -79,9 +78,8 @@ export function ShiftsAndBreaksTab({ cafeterias, fetchAll }: { cafeterias: any[]
     if (!selectedCafe) return
     setSaving(true)
     try {
-      await updateDoc(doc(db, "cafetarias", selectedCafe.id), {
+      await phase3UpdateDoc("cafetarias", selectedCafe.id, {
         shifts,
-        updatedAt: serverTimestamp()
       })
       toast({
         title: "Success",

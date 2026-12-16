@@ -1,70 +1,46 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  orderBy,
-  where,
-  getDoc
-} from "firebase/firestore"
+import {
+  phase5AddDoc,
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+} from "@/lib/legacy-phase5-client"
 
-// ─── Vehicle Types ──────────────────────────────────────────────
 export type VehicleType = 'van' | 'truck' | 'bike' | 'car' | 'tempo' | 'other'
 export type VehicleStatus = 'active' | 'maintenance' | 'inactive'
 
 export interface Vehicle {
   id: string
-  vehicleNumber: string       // e.g. "MH02AB1234"
+  vehicleNumber: string
   vendorId: string
   type: VehicleType
-  capacity?: string           // e.g. "500kg", "200 plates"
+  capacity?: string
   driverName?: string
   driverPhone?: string
   status: VehicleStatus
-  lastInspectionDate?: string // ISO date string
+  lastInspectionDate?: string
   notes?: string
   createdAt?: any
   updatedAt?: any
 }
 
 const COLLECTION_NAME = 'vehicles'
-const vehiclesCollection = collection(db, COLLECTION_NAME)
 
 export const vehiclesService = {
   getAll: async (): Promise<Vehicle[]> => {
-    const q = query(vehiclesCollection, orderBy("vehicleNumber"))
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Vehicle))
+    return phase5GetDocs<Vehicle>(COLLECTION_NAME, undefined, { field: 'vehicleNumber', dir: 'asc' })
   },
 
   getById: async (id: string): Promise<Vehicle | null> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const docSnap = await getDoc(docRef)
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as Vehicle
-    }
-    return null
+    return phase5GetDoc<Vehicle>(COLLECTION_NAME, id)
   },
 
   getByVendor: async (vendorId: string): Promise<Vehicle[]> => {
-    const q = query(
-      vehiclesCollection, 
-      where("vendorId", "==", vendorId),
-      orderBy("vehicleNumber")
+    return phase5GetDocs<Vehicle>(
+      COLLECTION_NAME,
+      [{ field: 'vendorId', operator: '==', value: vendorId }],
+      { field: 'vehicleNumber', dir: 'asc' }
     )
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as Vehicle))
   },
 
   getActive: async (): Promise<Vehicle[]> => {
@@ -78,28 +54,22 @@ export const vehiclesService = {
   },
 
   add: async (data: Omit<Vehicle, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
+    const id = await phase5AddDoc(COLLECTION_NAME, {
       ...data,
       vehicleNumber: data.vehicleNumber.toUpperCase().replace(/\s/g, ''),
       status: data.status || 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }
-    return await addDoc(vehiclesCollection, payload)
+    })
+    return { id }
   },
 
   update: async (id: string, data: Partial<Omit<Vehicle, 'id'>>) => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const payload = {
+    await phase5UpdateDoc(COLLECTION_NAME, id, {
       ...data,
       ...(data.vehicleNumber ? { vehicleNumber: data.vehicleNumber.toUpperCase().replace(/\s/g, '') } : {}),
-      updatedAt: serverTimestamp(),
-    }
-    return await updateDoc(docRef, payload)
+    })
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    return await deleteDoc(docRef)
+    await phase5DeleteDoc(COLLECTION_NAME, id)
   },
 }

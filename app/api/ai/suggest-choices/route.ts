@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import OpenAI from "openai"
 import { collection, getDocs } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service"
 
 export const runtime = "nodejs"
 export const maxDuration = 300
@@ -162,17 +163,17 @@ export async function POST(req: Request) {
       ]
     }
 
-    // --- Fetch Reference Data in Parallel ---
-    const [trainingProfilesSnap, mealPlansSnap, subMealPlansSnap, menuItemsSnap] = await Promise.all([
+    // --- Fetch Reference Data in Parallel (Cloud SQL + aiTrainingProfiles from Firestore) ---
+    const [trainingProfilesSnap, mealPlansRaw, subMealPlansRaw, menuItemsRaw] = await Promise.all([
       getDocs(collection(db, "aiTrainingProfiles")),
-      getDocs(collection(db, "mealPlans")),
-      getDocs(collection(db, "subMealPlans")),
-      getDocs(collection(db, "menuItems")),
+      listPhase3Docs("mealPlans"),
+      listPhase3Docs("subMealPlans"),
+      listPhase3Docs("menuItems"),
     ])
 
-    const mealPlans = mealPlansSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))
-    const subMealPlans = subMealPlansSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))
-    const menuItems = menuItemsSnap.docs.map(d => ({ id: d.id, name: (d.data() as any).name, category: (d.data() as any).category || "" }))
+    const mealPlans = mealPlansRaw as any[]
+    const subMealPlans = subMealPlansRaw as any[]
+    const menuItems = menuItemsRaw.map((d: any) => ({ id: d.id, name: d.name, category: d.category || "" }))
     const menuItemMap = new Map(menuItems.map(i => [i.id, i]))
 
     // Map training profiles by document id

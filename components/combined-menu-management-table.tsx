@@ -2,8 +2,7 @@
 
 import { useState, useEffect } from "react"
 import { useRouter } from "next/navigation"
-import { getDocs, collection, deleteDoc, doc } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3DeleteDoc, phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -40,11 +39,7 @@ export default function CombinedMenuManagementTable() {
   const loadMenus = async () => {
     try {
       setLoading(true)
-      const snapshot = await getDocs(collection(db, "combinedMenus"))
-      const menusData = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as CombinedMenu[]
+      const menusData = await phase3GetDocs<CombinedMenu>("combinedMenus")
       setMenus(menusData)
     } catch (error) {
       console.error("Error loading combined menus:", error)
@@ -56,7 +51,7 @@ export default function CombinedMenuManagementTable() {
   const handleDelete = async (id: string) => {
     try {
       setDeleting(id)
-      await deleteDoc(doc(db, "combinedMenus", id))
+      await phase3DeleteDoc("combinedMenus", id)
       setMenus(menus.filter((m) => m.id !== id))
     } catch (error) {
       console.error("Error deleting menu:", error)

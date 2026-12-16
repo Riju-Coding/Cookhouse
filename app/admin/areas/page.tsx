@@ -1,8 +1,7 @@
 "use client"
 
 import React, { useState, useEffect } from "react"
-import { db } from "@/lib/firebase"
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp } from "firebase/firestore"
+import { phase3AddDoc, phase3DeleteDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { toast } from "@/hooks/use-toast"
 
 // Icons
@@ -59,17 +58,17 @@ export default function AreasPage() {
   const fetchInitialData = async () => {
     try {
       setLoading(true)
-      const [areasSnap, companiesSnap, buildingsSnap, cafeteriasSnap] = await Promise.all([
-        getDocs(collection(db, 'areas')),
-        getDocs(collection(db, 'companies')),
-        getDocs(collection(db, 'buildings')),
-        getDocs(collection(db, 'cafetarias'))
+      const [areasList, companiesList, buildingsList, cafeteriasList] = await Promise.all([
+        phase3GetDocs<Area>('areas'),
+        phase3GetDocs<any>('companies'),
+        phase3GetDocs<any>('buildings'),
+        phase3GetDocs<any>('cafetarias')
       ])
 
-      setAreas(areasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Area)))
-      setCompanies(companiesSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setBuildings(buildingsSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-      setCafeterias(cafeteriasSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setAreas(areasList)
+      setCompanies(companiesList)
+      setBuildings(buildingsList)
+      setCafeterias(cafeteriasList)
     } catch (error) {
       console.error(error)
       toast({ title: "Error", description: "Failed to load data", variant: "destructive" })
@@ -101,18 +100,10 @@ export default function AreasPage() {
       setIsSaving(true)
       
       if (editingId) {
-        const docRef = doc(db, 'areas', editingId)
-        await updateDoc(docRef, {
-          ...formData,
-          updatedAt: serverTimestamp(),
-        })
+        await phase3UpdateDoc('areas', editingId, formData)
         toast({ title: "Success", description: "Area updated successfully" })
       } else {
-        await addDoc(collection(db, 'areas'), {
-          ...formData,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
+        await phase3AddDoc('areas', formData)
         toast({ title: "Success", description: "Area created successfully" })
       }
       setIsModalOpen(false)
@@ -130,7 +121,7 @@ export default function AreasPage() {
   const handleDelete = async (id: string) => {
     if (!confirm("Are you sure you want to delete this area?")) return
     try {
-      await deleteDoc(doc(db, 'areas', id))
+      await phase3DeleteDoc('areas', id)
       toast({ title: "Success", description: "Area deleted" })
       setAreas(areas.filter(item => item.id !== id))
     } catch (error) {

@@ -1,5 +1,10 @@
-import { collection, doc, setDoc, updateDoc, query, where, getDocs, Timestamp, orderBy, addDoc } from 'firebase/firestore'
-import { db } from '../firebase'
+import { Timestamp } from 'firebase/firestore'
+import {
+  phase5AddDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+  toFirestoreTimestamp,
+} from '@/lib/legacy-phase5-client'
 
 export interface Reminder {
   id: string
@@ -14,37 +19,34 @@ export interface Reminder {
 
 const COLLECTION_NAME = 'reminders'
 
+function mapReminder(r: any): Reminder {
+  return {
+    ...r,
+    dueDate: toFirestoreTimestamp(r.dueDate),
+    createdAt: toFirestoreTimestamp(r.createdAt),
+  } as Reminder
+}
+
 export const reminderService = {
   async createReminder(data: Omit<Reminder, 'id' | 'createdAt' | 'completed'>): Promise<string> {
-    const docRef = await addDoc(collection(db, COLLECTION_NAME), {
+    return phase5AddDoc(COLLECTION_NAME, {
       ...data,
       completed: false,
-      createdAt: Timestamp.now()
+      createdAt: new Date().toISOString(),
     })
-    return docRef.id
   },
 
   async getReminders(userId: string, includeCompleted = false): Promise<Reminder[]> {
-    const constraints: any[] = [
-      where('userId', '==', userId)
-    ]
+    const filters: any[] = [{ field: 'userId', operator: '==', value: userId }]
     if (!includeCompleted) {
-      constraints.push(where('completed', '==', false))
+      filters.push({ field: 'completed', operator: '==', value: false })
     }
-    
-    // Note: Due to composite index requirements, we might just order client-side if we filter by completed,
-    // or we can sort by dueDate if we create the composite index in Firebase.
-    // For now we'll fetch and sort client side to avoid missing index errors.
-    
-    const q = query(collection(db, COLLECTION_NAME), ...constraints)
-    const snap = await getDocs(q)
-    const reminders = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Reminder))
-    
+    const items = await phase5GetDocs<any>(COLLECTION_NAME, filters)
+    const reminders = items.map(mapReminder)
     return reminders.sort((a, b) => a.dueDate.seconds - b.dueDate.seconds)
   },
 
   async markCompleted(reminderId: string): Promise<void> {
-    const docRef = doc(db, COLLECTION_NAME, reminderId)
-    await updateDoc(docRef, { completed: true })
-  }
+    await phase5UpdateDoc(COLLECTION_NAME, reminderId, { completed: true })
+  },
 }

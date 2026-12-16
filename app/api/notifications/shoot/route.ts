@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
 import { db } from "@/lib/firebase"
 import { collection, getDocs, addDoc, serverTimestamp } from "firebase/firestore"
+import {
+  systemCreatePhase5Doc,
+  systemListNotificationTargetUsers,
+} from "@/src/modules/ops/legacy-phase5.service"
 
 export const runtime = "nodejs"
 
@@ -41,13 +45,22 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Missing required ticketId or companyId" }, { status: 400 })
     }
 
-    // 1. Fetch active users to find who should receive this notification
-    const usersSnap = await getDocs(collection(db, "users"))
+    // 1. Fetch active users (Cloud SQL primary, Firestore fallback)
+    let rawUsers: any[] = []
+    try {
+      rawUsers = await systemListNotificationTargetUsers()
+    } catch (sqlErr) {
+      console.warn("[Phase5 SQL] notifications target users fallback to Firestore:", sqlErr)
+    }
+    if (rawUsers.length === 0) {
+      const usersSnap = await getDocs(collection(db, "users"))
+      rawUsers = usersSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }))
+    }
+
     const eligibleUserIds: string[] = []
     const tokensSet = new Set<string>()
 
-    usersSnap.docs.forEach((docSnap) => {
-      const u = docSnap.data()
+    rawUsers.forEach((u) => {
       if (u.status === "inactive") return
 
       // Permission check: if canViewTickets is explicitly false, skip
@@ -90,7 +103,7 @@ export async function POST(req: NextRequest) {
       }
 
       if (isEligible) {
-        eligibleUserIds.push(docSnap.id)
+        eligibleUserIds.push(u.id)
 
         // Collect push tokens
         if (u.devices && typeof u.devices === "object") {
@@ -110,11 +123,11 @@ export async function POST(req: NextRequest) {
       t.startsWith("ExponentPushToken") || t.startsWith("ExpoPushToken")
     )
 
-    // 2. Write to Firestore `live_notifications` collection for instant realtime app delivery
+    // 2. Save to Cloud SQL `live_notifications` + best-effort Firestore mirror
     const notifTitle = `🎫 New Feedback: ${category}`
     const notifBody = `${cafeName ? cafeName + " · " : ""}${companyName}: ${title || description.substring(0, 100)}`
 
-    const notifDocRef = await addDoc(collection(db, "live_notifications"), {
+    const notifPayload = {
       type: "feedback_ticket",
       ticketId,
       title: notifTitle,
@@ -130,9 +143,17 @@ export async function POST(req: NextRequest) {
       creatorName,
       targetUserIds: eligibleUserIds,
       tokensCount: pushTokens.length,
-      createdAt: serverTimestamp(),
+      createdAt: new Date().toISOString(),
       readBy: [],
-    })
+    }
+
+    const createdNotif = await systemCreatePhase5Doc("live_notifications", notifPayload)
+    const notifDocRef = { id: createdNotif.id }
+    addDoc(collection(db, "live_notifications"), {
+      ...notifPayload,
+      sqlId: createdNotif.id,
+      createdAt: serverTimestamp(),
+    }).catch(() => {})
 
     // 3. Dispatch Push Notifications via Expo HTTP Push API
     let pushReceiptsCount = 0

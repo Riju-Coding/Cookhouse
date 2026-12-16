@@ -2,8 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from "react"
 import { useRouter } from "next/navigation"
-import { db } from "@/lib/firebase"
-import { collection, getDocs } from "firebase/firestore"
+import { phase3GetDocs } from "@/lib/legacy-phase3-client"
 import { vehiclesService, type Vehicle, type VehicleType, type VehicleStatus } from "@/lib/firestore/vehiclesService"
 import { toast } from "@/hooks/use-toast"
 
@@ -67,12 +66,12 @@ export default function VehiclesPage() {
   const fetchData = async () => {
     try {
       setLoading(true)
-      const [vehicleData, vendorSnap] = await Promise.all([
+      const [vehicleData, vendorData] = await Promise.all([
         vehiclesService.getAll(),
-        getDocs(collection(db, 'vendors'))
+        phase3GetDocs('vendors')
       ])
       setVehicles(vehicleData)
-      setVendors(vendorSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      setVendors(vendorData)
     } catch (error) {
       console.error(error)
       toast({ title: "Error", description: "Failed to load vehicles", variant: "destructive" })

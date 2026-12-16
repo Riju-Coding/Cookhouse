@@ -25,21 +25,35 @@ import {
   formatRecordTime,
   isSameDay,
 } from "@/lib/attendance-email"
+import { listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service"
+import {
+  systemCreatePhase4Doc,
+  systemGetPhase4Setting,
+  systemListPhase4Docs,
+  systemSetPhase4Setting,
+} from "@/src/modules/workforce/legacy-phase4.service"
 
 export const runtime = "nodejs"
 
 async function loadSmtpConfig(): Promise<SmtpConfig> {
   try {
-    const docRef = doc(db, "settings", "attendance_email_settings")
-    const snap = await getDoc(docRef)
-    if (snap.exists()) {
-      const data = snap.data()
+    let data: any = null
+    try {
+      data = await systemGetPhase4Setting("attendance_email_settings")
+    } catch (sqlErr) {
+      console.warn("[Phase4 SQL] shoot-mail SMTP config fallback:", sqlErr)
+    }
+    if (!data) {
+      const snap = await getDoc(doc(db, "settings", "attendance_email_settings"))
+      if (snap.exists()) data = snap.data()
+    }
+    if (data) {
       return {
         host: data.smtpHost || DEFAULT_ATTENDANCE_SMTP_CONFIG.host,
         port: Number(data.smtpPort) || DEFAULT_ATTENDANCE_SMTP_CONFIG.port,
         secure: data.smtpSecure !== undefined ? Boolean(data.smtpSecure) : DEFAULT_ATTENDANCE_SMTP_CONFIG.secure,
         user: data.smtpUser || DEFAULT_ATTENDANCE_SMTP_CONFIG.user,
-        pass: (data.smtpPass && data.smtpPass !== "ItCookhouse@!@#123") ? data.smtpPass : DEFAULT_ATTENDANCE_SMTP_CONFIG.pass,
+        pass: data.smtpPass || process.env.ATTENDANCE_SMTP_PASS || DEFAULT_ATTENDANCE_SMTP_CONFIG.pass,
         fromName: data.fromName || DEFAULT_ATTENDANCE_SMTP_CONFIG.fromName,
         fromEmail: data.fromEmail || DEFAULT_ATTENDANCE_SMTP_CONFIG.fromEmail,
         to: data.toEmails || DEFAULT_ATTENDANCE_SMTP_CONFIG.to,
@@ -173,31 +187,43 @@ export async function POST(req: NextRequest) {
     // Filter provided client records strictly by the selected date (only this day's attendance)
     let attendanceRecords = (clientRecords || []).filter((r: any) => isSameDay(r.timestamp, isoDateStr))
 
-    // If no client records matched or none provided, query Firestore strictly for this specific date
+    // If no client records matched or none provided, query Cloud SQL (then Firestore fallback) for this date
     if (attendanceRecords.length === 0) {
-      try {
-        const startOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 0, 0, 0, 0)
-        const endOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 23, 59, 59, 999)
+      const startOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 0, 0, 0, 0)
+      const endOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 23, 59, 59, 999)
 
-        const attRef = collection(db, "attendance")
-        const q = query(
-          attRef,
-          where("timestamp", ">=", Timestamp.fromDate(startOfDay)),
-          where("timestamp", "<=", Timestamp.fromDate(endOfDay)),
-          orderBy("timestamp", "desc")
-        )
-        const snap = await getDocs(q)
-        attendanceRecords = snap.docs
-          .map(d => ({ id: d.id, ...d.data() }))
-          .filter((r: any) => isSameDay(r.timestamp, isoDateStr))
-      } catch (fetchErr) {
-        console.warn("Could not query by date timestamp, falling back to query with local filter:", fetchErr)
-        const attRef = collection(db, "attendance")
-        const q = query(attRef, orderBy("timestamp", "desc"), limit(500))
-        const snap = await getDocs(q)
-        attendanceRecords = snap.docs
-          .map(d => ({ id: d.id, ...d.data() }))
-          .filter((r: any) => isSameDay(r.timestamp, isoDateStr))
+      try {
+        const sqlRecords = await systemListPhase4Docs("attendance", {
+          sinceIso: startOfDay.toISOString(),
+          untilIso: endOfDay.toISOString(),
+        })
+        attendanceRecords = sqlRecords.filter((r: any) => isSameDay(r.timestamp, isoDateStr))
+      } catch (sqlAttErr) {
+        console.warn("[Phase4 SQL] Attendance fetch fallback to Firestore:", sqlAttErr)
+      }
+
+      if (attendanceRecords.length === 0) {
+        try {
+          const attRef = collection(db, "attendance")
+          const q = query(
+            attRef,
+            where("timestamp", ">=", Timestamp.fromDate(startOfDay)),
+            where("timestamp", "<=", Timestamp.fromDate(endOfDay)),
+            orderBy("timestamp", "desc")
+          )
+          const snap = await getDocs(q)
+          attendanceRecords = snap.docs
+            .map(d => ({ id: d.id, ...d.data() }))
+            .filter((r: any) => isSameDay(r.timestamp, isoDateStr))
+        } catch (fetchErr) {
+          console.warn("Could not query by date timestamp, falling back to query with local filter:", fetchErr)
+          const attRef = collection(db, "attendance")
+          const q = query(attRef, orderBy("timestamp", "desc"), limit(500))
+          const snap = await getDocs(q)
+          attendanceRecords = snap.docs
+            .map(d => ({ id: d.id, ...d.data() }))
+            .filter((r: any) => isSameDay(r.timestamp, isoDateStr))
+        }
       }
     }
 
@@ -212,10 +238,17 @@ export async function POST(req: NextRequest) {
     let companiesList = clientCompanies || []
     if (!companiesList || companiesList.length === 0) {
       try {
-        const cSnap = await getDocs(collection(db, "companies"))
-        companiesList = cSnap.docs.map(d => ({ id: d.id, ...d.data() }))
-      } catch (cErr) {
-        console.warn("Could not fetch companies list:", cErr)
+        companiesList = await listPhase3Docs("companies")
+      } catch (sqlCErr) {
+        console.warn("[Phase3 SQL] shoot-mail companies fallback:", sqlCErr)
+      }
+      if (!companiesList || companiesList.length === 0) {
+        try {
+          const cSnap = await getDocs(collection(db, "companies"))
+          companiesList = cSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+        } catch (cErr) {
+          console.warn("Could not fetch companies list:", cErr)
+        }
       }
     }
 
@@ -682,10 +715,10 @@ export async function POST(req: NextRequest) {
         errMsg = "Google Workspace rejected authentication: 2-Step Verification is active on this account, requiring an App Password. Please generate a 16-character App Password at https://myaccount.google.com/apppasswords and enter it in the SMTP settings."
       }
 
-      // Log failure in Firestore
+      // Log failure in Cloud SQL + best-effort Firestore mirror
       try {
-        await addDoc(collection(db, "attendanceEmailLogs"), {
-          timestamp: serverTimestamp(),
+        const failPayload = {
+          timestamp: new Date().toISOString(),
           date: isoDateStr,
           dayName,
           to: toList.join(", "),
@@ -696,7 +729,13 @@ export async function POST(req: NextRequest) {
           status: "failed",
           error: errMsg,
           triggeredBy,
-        })
+        }
+        const created = await systemCreatePhase4Doc("attendanceEmailLogs", failPayload)
+        await addDoc(collection(db, "attendanceEmailLogs"), {
+          ...failPayload,
+          sqlId: created.id,
+          timestamp: serverTimestamp(),
+        }).catch(() => {})
       } catch (logErr) {
         console.warn("Failed to write failure log:", logErr)
       }
@@ -704,10 +743,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: errMsg }, { status: 500 })
     }
 
-    // 7. Log Success in Firestore
+    // 7. Log Success in Cloud SQL + best-effort Firestore mirror
     try {
-      await addDoc(collection(db, "attendanceEmailLogs"), {
-        timestamp: serverTimestamp(),
+      const okPayload = {
+        timestamp: new Date().toISOString(),
         date: isoDateStr,
         dayName,
         to: toList.join(", "),
@@ -718,21 +757,27 @@ export async function POST(req: NextRequest) {
         status: "success",
         messageId: sendResult?.messageId,
         triggeredBy,
-      })
+      }
+      await systemCreatePhase4Doc("attendanceEmailLogs", okPayload)
 
-      // Update last shot info in settings
+      const shotState = {
+        lastShotDate: isoDateStr,
+        lastShotTimestamp: new Date().toISOString(),
+        lastShotStatus: "success",
+        lastShotError: null,
+      }
+      await systemSetPhase4Setting("attendance_email_settings", shotState, true)
+
       await setDoc(
         doc(db, "settings", "attendance_email_settings"),
         {
-          lastShotDate: isoDateStr,
+          ...shotState,
           lastShotTimestamp: serverTimestamp(),
-          lastShotStatus: "success",
-          lastShotError: null,
         },
         { merge: true }
-      )
+      ).catch(() => {})
     } catch (saveErr) {
-      console.warn("Failed to update Firestore attendance_email_settings doc:", saveErr)
+      console.warn("Failed to update attendance_email_settings / log:", saveErr)
     }
 
     return NextResponse.json({

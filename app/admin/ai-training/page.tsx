@@ -18,8 +18,14 @@ import { Textarea } from "@/components/ui/textarea"
 import { servicesService, subServicesService, mealPlansService, subMealPlansService, companiesService, type Company } from "@/lib/services"
 import type { Service, SubService, MealPlan, SubMealPlan } from "@/lib/types"
 import * as XLSX from "xlsx"
-import { doc, getDoc, setDoc, deleteDoc, updateDoc, collection, query, orderBy, getDocs, serverTimestamp } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import {
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5SetDoc,
+  phase5UpdateDoc,
+  toFirestoreTimestamp,
+} from "@/lib/legacy-phase5-client"
 import { format } from "date-fns"
 
 function formatExcelDate(val: any): string {
@@ -220,9 +226,8 @@ export default function AITrainingPage() {
       setLoadingProfile(true)
       const docId = isGlobal ? "GLOBAL_GLOBAL" : `${selectedServiceId}_${selectedSubServiceId}`
       try {
-        const snap = await getDoc(doc(db, "aiTrainingProfiles", docId))
-        if (snap.exists()) {
-          const data = snap.data()
+        const data = await phase5GetDoc<any>("aiTrainingProfiles", docId)
+        if (data) {
           setExistingProfile(data.profileText)
           setLastFeedback(data.lastFeedback || null)
           setLastAdvisory(data.lastAdvisory || null)
@@ -242,9 +247,16 @@ export default function AITrainingPage() {
 
   const fetchLogs = async () => {
     try {
-      const q = query(collection(db, "aiTrainingLogs"), orderBy("timestamp", "desc"))
-      const logsSnap = await getDocs(q)
-      setTrainingLogs(logsSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+      const items = await phase5GetDocs<any>("aiTrainingLogs", undefined, {
+        field: "timestamp",
+        dir: "desc",
+      })
+      setTrainingLogs(
+        items.map((d) => ({
+          ...d,
+          timestamp: toFirestoreTimestamp(d.timestamp || d.createdAt),
+        }))
+      )
     } catch (err) {
       console.error(err)
     }
@@ -1031,7 +1043,7 @@ export default function AITrainingPage() {
     }
     const docId = isGlobal ? "GLOBAL_GLOBAL" : `${selectedServiceId}_${selectedSubServiceId}`
     try {
-      await deleteDoc(doc(db, "aiTrainingProfiles", docId))
+      await phase5DeleteDoc("aiTrainingProfiles", docId)
       setExistingProfile(null)
       setLastFeedback(null)
       setLastAdvisory(null)
@@ -1052,7 +1064,7 @@ export default function AITrainingPage() {
   const handleDeleteLog = async (logId: string) => {
     if (!confirm("Are you sure you want to delete this training history record?")) return
     try {
-      await deleteDoc(doc(db, "aiTrainingLogs", logId))
+      await phase5DeleteDoc("aiTrainingLogs", logId)
       setTrainingLogs(prev => prev.filter(l => l.id !== logId))
       if (viewLog?.id === logId) setViewLog(null)
       toast({ title: "Log Deleted", description: "Training log record has been removed." })
@@ -1065,11 +1077,10 @@ export default function AITrainingPage() {
     setSavingProfileEdit(true)
     try {
       if (editingLogId) {
-        await updateDoc(doc(db, "aiTrainingLogs", editingLogId), {
+        await phase5UpdateDoc("aiTrainingLogs", editingLogId, {
           profileText: editProfileText,
           feedback: editFeedbackText,
           advisory: editAdvisoryText,
-          updatedAt: serverTimestamp(),
         })
         setTrainingLogs(prev => prev.map(l => l.id === editingLogId ? {
           ...l,
@@ -1088,12 +1099,16 @@ export default function AITrainingPage() {
         toast({ title: "Training Log Updated", description: "Changes saved successfully." })
       } else {
         const docId = isGlobal ? "GLOBAL_GLOBAL" : `${selectedServiceId}_${selectedSubServiceId}`
-        await setDoc(doc(db, "aiTrainingProfiles", docId), {
-          profileText: editProfileText,
-          lastFeedback: editFeedbackText,
-          lastAdvisory: editAdvisoryText,
-          updatedAt: serverTimestamp(),
-        }, { merge: true })
+        await phase5SetDoc(
+          "aiTrainingProfiles",
+          docId,
+          {
+            profileText: editProfileText,
+            lastFeedback: editFeedbackText,
+            lastAdvisory: editAdvisoryText,
+          },
+          { merge: true }
+        )
         setExistingProfile(editProfileText)
         setLastFeedback(editFeedbackText)
         setLastAdvisory(editAdvisoryText)
@@ -1216,12 +1231,16 @@ export default function AITrainingPage() {
     setApplyingReportProfile(true)
     try {
       const docId = isGlobal ? "GLOBAL_GLOBAL" : `${selectedServiceId}_${selectedSubServiceId}`
-      await setDoc(doc(db, "aiTrainingProfiles", docId), {
-        profileText: combinedReport.consolidatedRules,
-        lastFeedback: combinedReport.executiveSummary || "Synthesized from combined weekly report",
-        lastAdvisory: (combinedReport.actionChecklist || []).join("\n"),
-        updatedAt: serverTimestamp(),
-      }, { merge: true })
+      await phase5SetDoc(
+        "aiTrainingProfiles",
+        docId,
+        {
+          profileText: combinedReport.consolidatedRules,
+          lastFeedback: combinedReport.executiveSummary || "Synthesized from combined weekly report",
+          lastAdvisory: (combinedReport.actionChecklist || []).join("\n"),
+        },
+        { merge: true }
+      )
 
       setExistingProfile(combinedReport.consolidatedRules)
       setLastFeedback(combinedReport.executiveSummary || null)

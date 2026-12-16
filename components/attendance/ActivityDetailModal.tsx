@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from "react"
-import { collection, query, orderBy, onSnapshot, limit } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase4GetLoginSessionLogs } from "@/lib/legacy-phase4-client"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { MonitorPlay, MousePointer2, Keyboard, LayoutGrid, Clock, CalendarDays, Maximize2 } from "lucide-react"
@@ -20,25 +19,30 @@ export function ActivityDetailModal({ isOpen, onClose, session }: ActivityDetail
   useEffect(() => {
     if (!isOpen || !session?.id) return
 
-    // Listen to Screenshots
-    const screenshotsRef = collection(db, 'login_sessions', session.id, 'screenshots')
-    const qScreenshots = query(screenshotsRef, orderBy('serverTime', 'desc'), limit(10))
-    const unsubScreenshots = onSnapshot(qScreenshots, (snap) => {
-      setScreenshots(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })))
-    })
+    let active = true
+    const loadLogs = async () => {
+      try {
+        const [shots, acts] = await Promise.all([
+          phase4GetLoginSessionLogs(session.id, 'screenshots', 10),
+          phase4GetLoginSessionLogs(session.id, 'activity_logs', 50),
+        ])
+        if (active) {
+          setScreenshots(shots)
+          setActivityLogs(acts)
+        }
+      } catch (err) {
+        console.warn("Failed to load session activity logs:", err)
+      }
+    }
 
-    // Listen to Activity Logs
-    const activityRef = collection(db, 'login_sessions', session.id, 'activity_logs')
-    const qActivity = query(activityRef, orderBy('serverTime', 'desc'), limit(50))
-    const unsubActivity = onSnapshot(qActivity, (snap) => {
-      setActivityLogs(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })))
-    })
+    loadLogs()
+    const timer = setInterval(loadLogs, 15000)
 
     return () => {
-      unsubScreenshots()
-      unsubActivity()
+      active = false
+      clearInterval(timer)
     }
-  }, [isOpen, session])
+  }, [isOpen, session?.id])
 
   if (!session) return null
 

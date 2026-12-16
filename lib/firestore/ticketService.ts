@@ -1,5 +1,11 @@
-import { collection, doc, updateDoc, query, where, getDocs, Timestamp, orderBy, addDoc, getDoc } from 'firebase/firestore'
-import { db } from '../firebase'
+import { Timestamp } from 'firebase/firestore'
+import {
+  phase5AddDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+  toFirestoreTimestamp,
+} from '@/lib/legacy-phase5-client'
 
 export type TicketPriority = 'Low' | 'Medium' | 'High' | 'Critical'
 export type TicketStatus = 'Open' | 'In Progress' | 'Resolved' | 'Closed'
@@ -48,36 +54,69 @@ const TICKETS_COLLECTION = 'tickets'
 const COMMENTS_COLLECTION = 'ticket_comments'
 
 const SLA_HOURS: Record<TicketPriority, number> = {
-  'Low': 72,
-  'Medium': 48,
-  'High': 24,
-  'Critical': 4
+  Low: 72,
+  Medium: 48,
+  High: 24,
+  Critical: 4,
+}
+
+function hydrateTicket(raw: any): Ticket {
+  return {
+    ...raw,
+    createdAt: toFirestoreTimestamp(raw.createdAt),
+    updatedAt: toFirestoreTimestamp(raw.updatedAt || raw.createdAt),
+    slaBreachAt: toFirestoreTimestamp(raw.slaBreachAt || raw.createdAt),
+    ...(raw.resolvedAt ? { resolvedAt: toFirestoreTimestamp(raw.resolvedAt) } : {}),
+  } as Ticket
+}
+
+function hydrateComment(raw: any): TicketComment {
+  return {
+    ...raw,
+    timestamp: toFirestoreTimestamp(raw.timestamp || raw.createdAt),
+  } as TicketComment
 }
 
 export const ticketService = {
   async createTicket(data: Omit<Ticket, 'id' | 'createdAt' | 'updatedAt' | 'slaBreachAt' | 'status'>): Promise<string> {
-    const now = Timestamp.now()
+    const now = new Date()
     const slaMs = SLA_HOURS[data.priority] * 60 * 60 * 1000
-    const slaBreachAt = Timestamp.fromMillis(now.toMillis() + slaMs)
+    const slaBreachAtIso = new Date(now.getTime() + slaMs).toISOString()
 
-    const docRef = await addDoc(collection(db, TICKETS_COLLECTION), {
+    const payload = {
       ...data,
       status: 'Open',
-      createdAt: now,
-      updatedAt: now,
-      slaBreachAt
-    })
-    
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      slaBreachAt: slaBreachAtIso,
+    }
+
+    let ticketId = ''
+    try {
+      ticketId = await phase5AddDoc(TICKETS_COLLECTION, payload)
+    } catch {
+      // Public diner QR route (`/report/[id]`) has no admin session; use scoped public report endpoint
+      const pubRes = await fetch('/api/v1/phase5/public/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create_ticket', data: payload }),
+      })
+      if (!pubRes.ok) {
+        const errBody = await pubRes.json().catch(() => ({}))
+        throw new Error(errBody.error || 'Failed to create ticket')
+      }
+      const pubJson = await pubRes.json()
+      ticketId = pubJson.id
+    }
+
     // Sync to Google Sheets asynchronously (fire-and-forget)
     try {
       fetch('/api/tickets/sync-to-sheets', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ticketId: docRef.id,
-          date: now.toDate().toISOString(),
+          ticketId,
+          date: now.toISOString(),
           priority: data.priority,
           category: data.category || '',
           status: 'Open',
@@ -86,22 +125,20 @@ export const ticketService = {
           creatorName: data.creatorName,
           title: data.title,
           description: data.description,
-          photos: data.photos || []
+          photos: data.photos || [],
         }),
-      }).catch(err => console.error('Failed to sync ticket to sheets:', err));
+      }).catch(err => console.error('Failed to sync ticket to sheets:', err))
     } catch (err) {
-      console.error('Error initiating sync to sheets:', err);
+      console.error('Error initiating sync to sheets:', err)
     }
 
     // Trigger Live Notification Shoot (Expo push + live_notifications stream)
     try {
       fetch('/api/notifications/shoot', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ticketId: docRef.id,
+          ticketId,
           title: data.title,
           description: data.description,
           companyId: data.companyId,
@@ -112,22 +149,20 @@ export const ticketService = {
           cafeName: data.cafeName || '',
           category: data.category || 'General',
           priority: data.priority,
-          creatorName: data.creatorName || 'Public Guest'
+          creatorName: data.creatorName || 'Public Guest',
         }),
-      }).catch(err => console.error('Failed to shoot live notification:', err));
+      }).catch(err => console.error('Failed to shoot live notification:', err))
     } catch (err) {
-      console.error('Error initiating live notification shoot:', err);
+      console.error('Error initiating live notification shoot:', err)
     }
 
     // Trigger Department Feedback Email Shoot via operational SMTP
     try {
       fetch('/api/feedback/shoot-mail', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ticketId: docRef.id,
+          ticketId,
           title: data.title,
           description: data.description,
           category: data.category || 'General Feedback',
@@ -137,41 +172,37 @@ export const ticketService = {
           cafeName: data.cafeName || '',
           priority: data.priority,
           creatorName: data.creatorName || 'Public Guest',
-          photos: data.photos || []
+          photos: data.photos || [],
         }),
-      }).catch(err => console.error('Failed to shoot feedback email:', err));
+      }).catch(err => console.error('Failed to shoot feedback email:', err))
     } catch (err) {
-      console.error('Error initiating feedback email shoot:', err);
+      console.error('Error initiating feedback email shoot:', err)
     }
 
-    return docRef.id
+    return ticketId
   },
 
   async updateTicketStatus(
-    ticketId: string, 
-    status: TicketStatus, 
-    assigneeId?: string, 
+    ticketId: string,
+    status: TicketStatus,
+    assigneeId?: string,
     assigneeName?: string,
     resolutionData?: {
-      resolutionNotes?: string;
-      resolutionPhotoUrl?: string;
-      resolutionPhotos?: string[];
-      resolvedBy?: string;
-      resolvedByName?: string;
+      resolutionNotes?: string
+      resolutionPhotoUrl?: string
+      resolutionPhotos?: string[]
+      resolvedBy?: string
+      resolvedByName?: string
     }
   ): Promise<void> {
-    const docRef = doc(db, TICKETS_COLLECTION, ticketId)
-    const now = Timestamp.now()
-    const updateData: any = {
-      status,
-      updatedAt: now
-    }
+    const nowIso = new Date().toISOString()
+    const updateData: any = { status, updatedAt: nowIso }
     if (assigneeId && assigneeName) {
       updateData.assigneeId = assigneeId
       updateData.assigneeName = assigneeName
     }
     if (status === 'Resolved' || status === 'Closed') {
-      updateData.resolvedAt = now
+      updateData.resolvedAt = nowIso
       if (resolutionData) {
         if (resolutionData.resolutionNotes) updateData.resolutionNotes = resolutionData.resolutionNotes
         if (resolutionData.resolutionPhotoUrl) updateData.resolutionPhotoUrl = resolutionData.resolutionPhotoUrl
@@ -180,59 +211,98 @@ export const ticketService = {
         if (resolutionData.resolvedByName) updateData.resolvedByName = resolutionData.resolvedByName
       }
     }
-    await updateDoc(docRef, updateData)
+    await phase5UpdateDoc(TICKETS_COLLECTION, ticketId, updateData)
   },
 
-  async addTicketComment(ticketId: string, userId: string, userName: string, text: string, photos: string[] = [], userRole?: string): Promise<string> {
-    const now = Timestamp.now()
-    
-    // Add comment
-    const docRef = await addDoc(collection(db, COMMENTS_COLLECTION), {
-      ticketId,
-      userId,
-      userName,
-      userRole: userRole || null,
-      text,
-      photos,
-      timestamp: now
-    })
-
-    // Update ticket timestamp
-    await updateDoc(doc(db, TICKETS_COLLECTION, ticketId), {
-      updatedAt: now
-    })
-
-    return docRef.id
+  async addTicketComment(
+    ticketId: string,
+    userId: string,
+    userName: string,
+    text: string,
+    photos: string[] = [],
+    userRole?: string
+  ): Promise<string> {
+    const nowIso = new Date().toISOString()
+    try {
+      const id = await phase5AddDoc(COMMENTS_COLLECTION, {
+        ticketId,
+        userId,
+        userName,
+        userRole: userRole || null,
+        text,
+        photos,
+        timestamp: nowIso,
+      })
+      await phase5UpdateDoc(TICKETS_COLLECTION, ticketId, { updatedAt: nowIso })
+      return id
+    } catch {
+      const pubRes = await fetch('/api/v1/phase5/public/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'add_comment',
+          ticketId,
+          userId,
+          userName,
+          userRole,
+          text,
+          photos,
+        }),
+      })
+      if (!pubRes.ok) throw new Error('Failed to add ticket comment')
+      const pubJson = await pubRes.json()
+      return pubJson.id
+    }
   },
 
   async getTickets(companyId?: string): Promise<Ticket[]> {
-    const constraints: any[] = [orderBy('createdAt', 'desc')]
-    if (companyId) {
-      constraints.unshift(where('companyId', '==', companyId))
-    }
-    const q = query(collection(db, TICKETS_COLLECTION), ...constraints)
-    const snap = await getDocs(q)
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as Ticket))
+    const filters = companyId ? [{ field: 'companyId' as const, operator: '==' as const, value: companyId }] : undefined
+    const items = await phase5GetDocs<any>(TICKETS_COLLECTION, filters, { field: 'createdAt', dir: 'desc' })
+    return items.map(hydrateTicket)
   },
 
   async getAssignedTickets(assigneeId: string): Promise<Ticket[]> {
-    const q = query(collection(db, TICKETS_COLLECTION), where('assigneeId', '==', assigneeId), orderBy('createdAt', 'desc'))
-    const snap = await getDocs(q)
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as Ticket))
+    const items = await phase5GetDocs<any>(
+      TICKETS_COLLECTION,
+      [{ field: 'assigneeId', operator: '==', value: assigneeId }],
+      { field: 'createdAt', dir: 'desc' }
+    )
+    return items.map(hydrateTicket)
   },
 
   async getTicketComments(ticketId: string): Promise<TicketComment[]> {
-    const q = query(collection(db, COMMENTS_COLLECTION), where('ticketId', '==', ticketId), orderBy('timestamp', 'asc'))
-    const snap = await getDocs(q)
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as TicketComment))
+    try {
+      const items = await phase5GetDocs<any>(
+        COMMENTS_COLLECTION,
+        [{ field: 'ticketId', operator: '==', value: ticketId }],
+        { field: 'timestamp', dir: 'asc' }
+      )
+      return items.map(hydrateComment)
+    } catch {
+      if (typeof window !== 'undefined') {
+        const res = await fetch(`/api/v1/phase5/public/report?ticketId=${encodeURIComponent(ticketId)}`)
+        if (res.ok) {
+          const json = await res.json()
+          return (json.comments || []).map(hydrateComment)
+        }
+      }
+      return []
+    }
   },
 
   async getTicketById(ticketId: string): Promise<Ticket | null> {
-    const docRef = doc(db, TICKETS_COLLECTION, ticketId)
-    const snap = await getDoc(docRef)
-    if (snap.exists()) {
-      return { id: snap.id, ...snap.data() } as Ticket
+    try {
+      const item = await phase5GetDoc<any>(TICKETS_COLLECTION, ticketId)
+      return item ? hydrateTicket(item) : null
+    } catch {
+      if (typeof window !== 'undefined') {
+        const res = await fetch(`/api/v1/phase5/public/report?ticketId=${encodeURIComponent(ticketId)}`)
+        if (res.ok) {
+          const json = await res.json()
+          return json.ticket ? hydrateTicket(json.ticket) : null
+        }
+      }
+      return null
     }
-    return null
-  }
+  },
 }

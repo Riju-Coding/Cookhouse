@@ -1,18 +1,10 @@
-import { db } from "@/lib/firebase"
-import { 
-  collection, 
-  getDocs, 
-  addDoc, 
-  doc, 
-  updateDoc, 
-  setDoc,
-  deleteDoc, 
-  serverTimestamp,
-  query,
-  orderBy,
-  where,
-  getDoc
-} from "firebase/firestore"
+import {
+  phase5AddDoc,
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5SetDoc,
+} from "@/lib/legacy-phase5-client"
 
 // ─── Template Types ─────────────────────────────────────────────
 export type ComplianceTemplateType = 
@@ -63,74 +55,45 @@ export interface ComplianceTemplate {
 }
 
 const COLLECTION_NAME = 'complianceTemplates'
-const complianceTemplatesCollection = collection(db, COLLECTION_NAME)
 
 export const complianceTemplatesService = {
   getAll: async (): Promise<ComplianceTemplate[]> => {
-    const q = query(complianceTemplatesCollection, orderBy("name"))
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceTemplate))
+    return phase5GetDocs<ComplianceTemplate>(COLLECTION_NAME, undefined, { field: 'name', dir: 'asc' })
   },
 
   getById: async (id: string): Promise<ComplianceTemplate | null> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const docSnap = await getDoc(docRef)
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as ComplianceTemplate
-    }
-    return null
+    return phase5GetDoc<ComplianceTemplate>(COLLECTION_NAME, id)
   },
 
   getByType: async (type: ComplianceTemplateType): Promise<ComplianceTemplate[]> => {
-    const q = query(
-      complianceTemplatesCollection, 
-      where("type", "==", type)
+    return phase5GetDocs<ComplianceTemplate>(
+      COLLECTION_NAME,
+      [{ field: 'type', operator: '==', value: type }],
+      { field: 'name', dir: 'asc' }
     )
-    const snapshot = await getDocs(q)
-    const results = snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceTemplate))
-    return results.sort((a, b) => (a.name || "").localeCompare(b.name || ""))
   },
 
   getByVendor: async (vendorId: string): Promise<ComplianceTemplate[]> => {
-    const q = query(
-      complianceTemplatesCollection, 
-      where("vendorId", "==", vendorId)
+    return phase5GetDocs<ComplianceTemplate>(
+      COLLECTION_NAME,
+      [{ field: 'vendorId', operator: '==', value: vendorId }],
+      { field: 'name', dir: 'asc' }
     )
-    const snapshot = await getDocs(q)
-    const results = snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    } as ComplianceTemplate))
-    return results.sort((a, b) => (a.name || "").localeCompare(b.name || ""))
   },
 
   add: async (data: Omit<ComplianceTemplate, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const payload = {
+    const id = await phase5AddDoc(COLLECTION_NAME, {
       ...data,
       status: data.status || 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }
-    return await addDoc(complianceTemplatesCollection, payload)
+    })
+    return { id }
   },
 
   update: async (id: string, data: Partial<Omit<ComplianceTemplate, 'id'>>) => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const payload = {
-      ...data,
-      updatedAt: serverTimestamp(),
-    }
-    return await setDoc(docRef, payload, { merge: true })
+    await phase5SetDoc(COLLECTION_NAME, id, data as Record<string, any>, { merge: true })
   },
 
   delete: async (id: string) => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    return await deleteDoc(docRef)
+    await phase5DeleteDoc(COLLECTION_NAME, id)
   },
 }

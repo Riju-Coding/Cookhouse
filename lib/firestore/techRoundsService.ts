@@ -1,37 +1,40 @@
-import { collection, doc, getDoc, getDocs, addDoc, updateDoc, deleteDoc, query, orderBy } from "firebase/firestore"
-import { db } from "@/lib/firebase"
 import { TechRound } from "@/lib/types"
+import {
+  phase5AddDoc,
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+} from "@/lib/legacy-phase5-client"
 
 const COLLECTION_NAME = "techRounds"
 
 export const techRoundsService = {
   getAll: async (): Promise<TechRound[]> => {
-    const q = query(collection(db, COLLECTION_NAME), orderBy("createdAt", "desc"))
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as TechRound))
+    return phase5GetDocs<TechRound>(COLLECTION_NAME, undefined, { field: "createdAt", dir: "desc" })
   },
 
   getById: async (id: string): Promise<TechRound | null> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const docSnap = await getDoc(docRef)
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as TechRound
+    try {
+      return await phase5GetDoc<TechRound>(COLLECTION_NAME, id)
+    } catch {
+      return null
     }
-    return null
   },
 
   create: async (data: Omit<TechRound, "id">): Promise<TechRound> => {
-    const docRef = await addDoc(collection(db, COLLECTION_NAME), data)
-    return { ...data, id: docRef.id }
+    const id = await phase5AddDoc(COLLECTION_NAME, {
+      ...data,
+      createdAt: (data as any).createdAt || new Date().toISOString(),
+    })
+    return { ...data, id }
   },
 
   update: async (id: string, data: Partial<TechRound>): Promise<void> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    await updateDoc(docRef, data)
+    await phase5UpdateDoc(COLLECTION_NAME, id, data as Record<string, any>)
   },
 
   delete: async (id: string): Promise<void> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    await deleteDoc(docRef)
-  }
+    await phase5DeleteDoc(COLLECTION_NAME, id)
+  },
 }

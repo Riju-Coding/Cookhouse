@@ -2,17 +2,25 @@ import { NextRequest, NextResponse } from "next/server"
 import { db } from "@/lib/firebase"
 import { doc, getDoc } from "firebase/firestore"
 import { format } from "date-fns"
+import { systemGetPhase4Setting } from "@/src/modules/workforce/legacy-phase4.service"
 
 export const runtime = "nodejs"
 
 export async function GET(req: NextRequest) {
   try {
     const todayStr = format(new Date(), "yyyy-MM-dd")
-    const docRef = doc(db, "settings", "attendance_email_settings")
-    const snap = await getDoc(docRef)
+    let data: any = null
+    try {
+      data = await systemGetPhase4Setting("attendance_email_settings")
+    } catch (sqlErr) {
+      console.warn("[Phase4 SQL] cron attendance-3pm fallback:", sqlErr)
+    }
+    if (!data) {
+      const snap = await getDoc(doc(db, "settings", "attendance_email_settings"))
+      if (snap.exists()) data = snap.data()
+    }
 
-    if (snap.exists()) {
-      const data = snap.data()
+    if (data) {
       if (!data.autoShootEnabled) {
         return NextResponse.json({ message: "3:00 PM Auto-Shoot is currently disabled in settings." })
       }

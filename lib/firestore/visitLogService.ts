@@ -1,5 +1,5 @@
-import { collection, doc, setDoc, updateDoc, query, where, getDocs, Timestamp, orderBy, addDoc } from 'firebase/firestore'
-import { db } from '../firebase'
+import { Timestamp } from 'firebase/firestore'
+import { phase4AddDoc, phase4GetDocs } from '@/lib/legacy-phase4-client'
 
 export interface VisitLog {
   id: string
@@ -9,7 +9,7 @@ export interface VisitLog {
   companyName: string
   notes: string
   photos: string[]
-  timestamp: Timestamp
+  timestamp: Timestamp | string
   location?: { lat: number, lng: number }
 }
 
@@ -17,29 +17,21 @@ const COLLECTION_NAME = 'visit_logs'
 
 export const visitLogService = {
   async logVisit(data: Omit<VisitLog, 'id' | 'timestamp'>): Promise<string> {
-    const docRef = await addDoc(collection(db, COLLECTION_NAME), {
+    return phase4AddDoc(COLLECTION_NAME, {
       ...data,
-      timestamp: Timestamp.now()
+      timestamp: new Date().toISOString(),
     })
-    return docRef.id
   },
 
   async getVisitLogsByKAM(kamId: string): Promise<VisitLog[]> {
-    const q = query(
-      collection(db, COLLECTION_NAME),
-      where('kamId', '==', kamId),
-      orderBy('timestamp', 'desc')
+    return phase4GetDocs<VisitLog>(
+      COLLECTION_NAME,
+      [{ field: 'kamId', operator: '==', value: kamId }],
+      { field: 'timestamp', dir: 'desc' }
     )
-    const snap = await getDocs(q)
-    return snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as VisitLog))
   },
 
   async getAllVisitLogs(): Promise<VisitLog[]> {
-    const q = query(
-      collection(db, COLLECTION_NAME),
-      orderBy('timestamp', 'desc')
-    )
-    const snap = await getDocs(q)
-    return snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as VisitLog))
+    return phase4GetDocs<VisitLog>(COLLECTION_NAME, undefined, { field: 'timestamp', dir: 'desc' })
   }
 }

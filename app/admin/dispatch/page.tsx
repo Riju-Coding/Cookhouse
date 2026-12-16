@@ -61,8 +61,10 @@ import {
   Clock,
   Coffee
 } from "lucide-react"
-import { collection, getDocs, doc, getDoc, setDoc, serverTimestamp, query, where } from "firebase/firestore"
+import { collection, getDocs } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { legacyIamFetch } from "@/lib/legacy-iam-client"
+import { phase3GetDoc, phase3GetDocs, phase3SetDoc } from "@/lib/legacy-phase3-client"
 import { toast } from "@/hooks/use-toast"
 import { servicesService, subServicesService, menuItemsService, subMealPlansService, mealPlanStructureAssignmentsService } from "@/lib/services"
 import type { Service, SubService, MenuItem, SubMealPlan } from "@/lib/types"
@@ -843,7 +845,7 @@ export default function DispatchManagementPage() {
         (ing.oldItemName ? (ingredientsMap.get(ing.oldItemName.trim().toLowerCase()) || ingredientsMap.get(ing.oldItemName.trim().toUpperCase())) : null)
 
       const eff = getEffectiveIngredientPrice(matchedIng, targetDate)
-      const lineCost = calculateIngredientCost(ing.quantity || 0, ing.unit || "Kg", eff.price, eff.unit)
+      const lineCost = calculateIngredientCost(ing.quantity || 0, ing.unit || "Kg", eff.price, eff.unit, eff.packNetQty, eff.packNetUnit)
       totalIngCost += lineCost
 
       const qUnit = (ing.unit || "").toLowerCase().trim()
@@ -894,16 +896,22 @@ export default function DispatchManagementPage() {
     try {
       setLoading(true)
       // Load companies, services, subServices, menuItems, recipeMaster in parallel
-      const [compSnap, srvs, subs, items, recipeSnap, ings, smpList, mpsAssignments] = await Promise.all([
-        getDocs(collection(db, "companies")),
+      const [compsRaw, srvs, subs, items, recipesRaw, ings, smpList, mpsAssignments] = await Promise.all([
+        phase3GetDocs<any>("companies"),
         servicesService.getAll().catch(() => []),
         subServicesService.getAll().catch(() => []),
         menuItemsService.getAll().catch(() => []),
-        getDocs(collection(db, "recipeMaster")).catch(() => ({ docs: [] } as any)),
+        legacyIamFetch<{ items: any[] }>("/api/v1/erp/legacy/recipes?source=recipeMaster")
+          .then((r) => r.items || [])
+          .catch(() =>
+            getDocs(collection(db, "recipeMaster"))
+              .then((s) => s.docs.map((d) => ({ id: d.id, ...d.data() })))
+              .catch(() => [])
+          ),
         ingredientsService.getAll().catch(() => []), subMealPlansService.getAll().catch(() => []), mealPlanStructureAssignmentsService.getAll().catch(() => [])
       ])
 
-      const comps = compSnap.docs.map(d => ({ id: d.id, name: (d.data().name || "Unnamed") as string }))
+      const comps = (compsRaw || []).map((c: any) => ({ id: c.id, name: (c.name || "Unnamed") as string }))
       setAllCompanies(comps)
       setAllServices(srvs || [])
       setAllSubServices(subs || [])
@@ -912,10 +920,9 @@ export default function DispatchManagementPage() {
       const smpMap = new Map<string, SubMealPlan>(); (smpList || []).forEach((s: any) => smpMap.set(s.id, s)); setSubMealPlansMap(smpMap); setStructureAssignments(mpsAssignments || []);
 
       const rMap = new Map<string, any>()
-      recipeSnap.docs.forEach((d: any) => {
-        const data = d.data()
-        if (data.menuItemId) rMap.set(data.menuItemId, { id: d.id, ...data })
-        if (data.name) rMap.set(data.name.trim().toUpperCase(), { id: d.id, ...data })
+      ;(recipesRaw || []).forEach((data: any) => {
+        if (data.menuItemId) rMap.set(data.menuItemId, data)
+        if (data.name) rMap.set(data.name.trim().toUpperCase(), data)
       })
       setRecipeMap(rMap)
 
@@ -1079,7 +1086,7 @@ export default function DispatchManagementPage() {
     try {
       setLoading(true)
       const docId = `dispatch_${dateStr}`
-      const docSnap = await getDoc(doc(db, "dailyDispatch", docId))
+      const savedDoc = await phase3GetDoc<DailyDispatchDocument>("dailyDispatch", docId)
 
       const curItemMap = passedItemMap || menuItemsMap
       const curSMap = passedSMap || servicesMap
@@ -1087,8 +1094,8 @@ export default function DispatchManagementPage() {
       const curRMap = passedRMap || recipeMap
       const curComps = passedComps || allCompanies; const curSmpMap = passedSmpMap || subMealPlansMap; const curAssignments = passedAssignments || structureAssignments;
 
-      if (docSnap.exists()) {
-        const data = docSnap.data() as DailyDispatchDocument
+      if (savedDoc) {
+        const data = savedDoc
         // Repair dish names & service metadata in case any were saved as "Dish #..."
         const repairedCompanies = (data.companies || []).map(comp => ({
           ...comp,
@@ -1137,26 +1144,23 @@ export default function DispatchManagementPage() {
       const curComps = passedComps || allCompanies; const curSmpMap = passedSmpMap || subMealPlansMap; const curAssignments = passedAssignments || structureAssignments;
 
       // Query companyMenus that cover this date
-      const q = query(
-        collection(db, "companyMenus"),
-        where("startDate", "<=", dateStr)
-      )
-      const snap = await getDocs(q)
-      
+      const matchedMenus = await phase3GetDocs<any>("companyMenus", [
+        { field: "startDate", operator: "<=", value: dateStr },
+      ])
+
       const newCompanyDispatches: CompanyDispatch[] = []
 
       const dateObj = new Date(dateStr + "T00:00:00")
       const dayLower = dateObj.toLocaleDateString("en-US", { weekday: "long" }).toLowerCase()
       const dayCap = dayLower.charAt(0).toUpperCase() + dayLower.slice(1)
 
-      snap.docs.forEach(docSnap => {
-        const data = docSnap.data()
+      matchedMenus.forEach(data => {
         // Check if date is within range
         if (data.endDate && data.endDate >= dateStr && data.menuData && data.menuData[dateStr]) {
           const extractedDishes = extractHierarchicalDishes(data.menuData[dateStr], curSMap, curSSMap, curSmpMap)
           
           if (extractedDishes.length > 0) {
-            const compId = data.companyId || docSnap.id
+            const compId = data.companyId || data.id
             const bldId = data.buildingId || ""
             const compAssign = (curAssignments || []).find((a: any) =>
               a.companyId === compId &&
@@ -1497,10 +1501,10 @@ export default function DispatchManagementPage() {
         totalMG: totalMG,
         totalWeightKg: totalWeight,
         companies: companiesDispatch,
-        updatedAt: serverTimestamp()
+        updatedAt: new Date().toISOString()
       }
 
-      await setDoc(doc(db, "dailyDispatch", docId), payload, { merge: true })
+      await phase3SetDoc("dailyDispatch", docId, payload, { merge: true })
 
       toast({
         title: "Dispatch Saved!",
@@ -1616,7 +1620,7 @@ export default function DispatchManagementPage() {
 
           const eff = getEffectiveIngredientPrice(matchedIng, selectedDate)
           const scaledQty = (ing.quantity || 0) * scale
-          const lineCost = calculateIngredientCost(scaledQty, ing.unit || "Kg", eff.price, eff.unit)
+          const lineCost = calculateIngredientCost(scaledQty, ing.unit || "Kg", eff.price, eff.unit, eff.packNetQty, eff.packNetUnit)
 
           const existing = ingMap.get(key)
           if (existing) {

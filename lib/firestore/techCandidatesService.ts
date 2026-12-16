@@ -1,47 +1,78 @@
-import { collection, doc, getDoc, getDocs, addDoc, updateDoc, deleteDoc, query, where, orderBy } from "firebase/firestore"
-import { db } from "@/lib/firebase"
 import { TechCandidate } from "@/lib/types"
+import {
+  phase5AddDoc,
+  phase5DeleteDoc,
+  phase5GetDoc,
+  phase5GetDocs,
+  phase5UpdateDoc,
+} from "@/lib/legacy-phase5-client"
 
 const COLLECTION_NAME = "techCandidates"
 
 export const techCandidatesService = {
   getAll: async (): Promise<TechCandidate[]> => {
-    const q = query(collection(db, COLLECTION_NAME), orderBy("createdAt", "desc"))
-    const snapshot = await getDocs(q)
-    return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as TechCandidate))
+    return phase5GetDocs<TechCandidate>(COLLECTION_NAME, undefined, { field: "createdAt", dir: "desc" })
   },
 
   getByEmail: async (email: string): Promise<TechCandidate | null> => {
-    const q = query(collection(db, COLLECTION_NAME), where("email", "==", email), where("status", "==", "pending"))
-    const snapshot = await getDocs(q)
-    if (!snapshot.empty) {
-      const docData = snapshot.docs[0]
-      return { id: docData.id, ...docData.data() } as TechCandidate
+    const clean = email.trim().toLowerCase()
+    try {
+      const items = await phase5GetDocs<TechCandidate>(COLLECTION_NAME, [
+        { field: "status", operator: "==", value: "pending" },
+      ])
+      return items.find((c) => String(c.email || "").trim().toLowerCase() === clean) ?? null
+    } catch {
+      if (typeof window !== "undefined") {
+        const res = await fetch(`/api/v1/phase5/public/exam?email=${encodeURIComponent(clean)}`)
+        if (res.ok) {
+          const json = await res.json()
+          return (json.candidate as TechCandidate) ?? null
+        }
+      }
+      return null
     }
-    return null
   },
 
   getById: async (id: string): Promise<TechCandidate | null> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    const docSnap = await getDoc(docRef)
-    if (docSnap.exists()) {
-      return { id: docSnap.id, ...docSnap.data() } as TechCandidate
+    try {
+      return await phase5GetDoc<TechCandidate>(COLLECTION_NAME, id)
+    } catch {
+      if (typeof window !== "undefined") {
+        const res = await fetch(`/api/v1/phase5/public/exam?candidateId=${encodeURIComponent(id)}`)
+        if (res.ok) {
+          const json = await res.json()
+          return (json.candidate as TechCandidate) ?? null
+        }
+      }
+      return null
     }
-    return null
   },
 
   create: async (data: Omit<TechCandidate, "id">): Promise<TechCandidate> => {
-    const docRef = await addDoc(collection(db, COLLECTION_NAME), data)
-    return { ...data, id: docRef.id }
+    const id = await phase5AddDoc(COLLECTION_NAME, {
+      ...data,
+      email: String(data.email || "").trim().toLowerCase(),
+      createdAt: (data as any).createdAt || new Date().toISOString(),
+    })
+    return { ...data, id }
   },
 
   update: async (id: string, data: Partial<TechCandidate>): Promise<void> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    await updateDoc(docRef, data)
+    try {
+      await phase5UpdateDoc(COLLECTION_NAME, id, data as Record<string, any>)
+    } catch {
+      if (typeof window !== "undefined") {
+        const res = await fetch("/api/v1/phase5/public/exam", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ candidateId: id, ...data }),
+        })
+        if (!res.ok) throw new Error("Failed to update candidate exam")
+      }
+    }
   },
 
   delete: async (id: string): Promise<void> => {
-    const docRef = doc(db, COLLECTION_NAME, id)
-    await deleteDoc(docRef)
-  }
+    await phase5DeleteDoc(COLLECTION_NAME, id)
+  },
 }

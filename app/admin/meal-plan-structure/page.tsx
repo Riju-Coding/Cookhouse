@@ -54,8 +54,7 @@ import {
   type SubMealPlan,
   type MealPlanStructureAssignment,
 } from "@/lib/services"
-import { collection, addDoc, updateDoc, doc, onSnapshot, query, where } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3GetDocs, phase3UpdateDoc } from "@/lib/legacy-phase3-client"
 import { Input } from "@/components/ui/input"
 import { useAuth } from "@/hooks/use-auth"
 import { approvalRequestsService } from "@/lib/firestore/approvalRequestsService"
@@ -292,135 +291,128 @@ export default function MealPlanStructurePage() {
 
   // --- LIVE REAL-TIME LISTENER FOR MAIN EDITOR ---
   useEffect(() => {
-    let unsubscribeBase: () => void
-    let unsubscribeMealPlans: () => void
+    let cancelled = false
 
-    if (selectedCompany && selectedBuilding) {
-      setLoading(true)
+    const loadStructures = async () => {
+      if (selectedCompany && selectedBuilding) {
+        setLoading(true)
+        try {
+          const [baseDocs, mealPlanDocs] = await Promise.all([
+            phase3GetDocs<any>("structureAssignments", [
+              { field: "companyId", operator: "==", value: selectedCompany },
+              { field: "buildingId", operator: "==", value: selectedBuilding },
+              { field: "status", operator: "==", value: "active" },
+            ]),
+            phase3GetDocs<any>("mealPlanStructureAssignments", [
+              { field: "companyId", operator: "==", value: selectedCompany },
+              { field: "buildingId", operator: "==", value: selectedBuilding },
+              { field: "status", operator: "==", value: "active" },
+            ]),
+          ])
+          if (cancelled) return
 
-      // 1. Listen to Base Structure (Rows)
-      const baseQuery = query(
-        collection(db, "structureAssignments"),
-        where("companyId", "==", selectedCompany),
-        where("buildingId", "==", selectedBuilding),
-        where("status", "==", "active")
-      )
+          if (baseDocs.length > 0) {
+            setBaseStructure(baseDocs[0].weekStructure || {})
+          } else {
+            setBaseStructure({})
+            toast({
+              title: "No Base Structure",
+              description: "Please configure 'Structure Assignment' first.",
+              variant: "destructive",
+            })
+          }
 
-      unsubscribeBase = onSnapshot(baseQuery, (snapshot) => {
-        if (!snapshot.empty) {
-          const data = snapshot.docs[0].data()
-          setBaseStructure(data.weekStructure || {})
-        } else {
-          setBaseStructure({})
-          toast({
-            title: "No Base Structure",
-            description: "Please configure 'Structure Assignment' first.",
-            variant: "destructive",
-          })
+          if (mealPlanDocs.length > 0) {
+            const firstDoc = mealPlanDocs[0]
+            setCurrentAssignmentId(firstDoc.id)
+            setWeeklyStructure(firstDoc.weekStructure || {})
+            setDailyMG(firstDoc.dailyMG || {})
+          } else {
+            setCurrentAssignmentId(null)
+            setWeeklyStructure({})
+            setDailyMG({})
+          }
+        } catch (error) {
+          console.error("Error loading meal plan structures:", error)
+        } finally {
+          if (!cancelled) setLoading(false)
         }
-      }, (error) => console.error("Error listening to base structure:", error))
-
-      // 2. Listen to Meal Plan Assignments (Grid Data)
-      const mealPlanQuery = query(
-        collection(db, "mealPlanStructureAssignments"),
-        where("companyId", "==", selectedCompany),
-        where("buildingId", "==", selectedBuilding),
-        where("status", "==", "active") 
-      )
-
-      unsubscribeMealPlans = onSnapshot(mealPlanQuery, (snapshot) => {
-        if (!snapshot.empty) {
-          const docSnap = snapshot.docs[0]
-          setCurrentAssignmentId(docSnap.id) 
-          setWeeklyStructure(docSnap.data().weekStructure || {})
-          setDailyMG(docSnap.data().dailyMG || {})
-        } else {
-          setCurrentAssignmentId(null)
-          setWeeklyStructure({})
-          setDailyMG({})
-        }
-        setLoading(false)
-      }, (error) => {
-        console.error("Error listening to meal plans:", error)
-        setLoading(false)
-      })
-
-    } else {
-      setBaseStructure({})
-      setWeeklyStructure({})
-      setCurrentAssignmentId(null)
+      } else {
+        setBaseStructure({})
+        setWeeklyStructure({})
+        setCurrentAssignmentId(null)
+      }
     }
 
+    void loadStructures()
+
     return () => {
-      if (unsubscribeBase) unsubscribeBase()
-      if (unsubscribeMealPlans) unsubscribeMealPlans()
+      cancelled = true
     }
   }, [selectedCompany, selectedBuilding])
 
   // --- LIVE REAL-TIME LISTENER FOR "VIEW ALL" MODAL ---
   useEffect(() => {
-    let unsubscribeAssignments: () => void
+    let cancelled = false
 
     const fetchAllLive = async () => {
       if (!isViewAllModalOpen || companies.length === 0) return
 
       setIsLoadingAllData(true)
       try {
-        const allBuildingsList = await buildingsService.getAll()
+        const [allBuildingsList, assignmentsData] = await Promise.all([
+          buildingsService.getAll(),
+          phase3GetDocs<MealPlanStructureAssignment>("mealPlanStructureAssignments", [
+            { field: "status", operator: "==", value: "active" },
+          ]),
+        ])
+        if (cancelled) return
+
         const activeBuildings = allBuildingsList.filter(b => !b.status || b.status === "active")
+        const data: Array<{ company: Company; buildings: Building[] }> = []
+        const weeklyData: Record<string, WeeklyStructure> = {}
+        const mgData: Record<string, Record<string, number>> = {}
 
-        const q = query(
-          collection(db, "mealPlanStructureAssignments"), 
-          where("status", "==", "active")
-        )
+        for (const company of companies) {
+          const companyBuildings = activeBuildings
+            .filter((b) => b.companyId === company.id)
+            .sort((a, b) => (a.name || "").localeCompare(b.name || ""))
 
-        unsubscribeAssignments = onSnapshot(q, (snapshot) => {
-          const assignmentsData = snapshot.docs.map(doc => doc.data() as MealPlanStructureAssignment)
-          const data: Array<{ company: Company; buildings: Building[] }> = []
-          const weeklyData: Record<string, WeeklyStructure> = {}
-          const mgData: Record<string, Record<string, number>> = {}
+          data.push({ company, buildings: companyBuildings })
 
-          for (const company of companies) {
-            const companyBuildings = activeBuildings
-              .filter((b) => b.companyId === company.id)
-              .sort((a, b) => (a.name || "").localeCompare(b.name || ""))
+          for (const building of companyBuildings) {
+            const buildingId = building.id
+            weeklyData[buildingId] = {}
 
-            data.push({ company, buildings: companyBuildings })
+            DAYS.forEach((day) => { weeklyData[buildingId][day] = [] })
 
-            for (const building of companyBuildings) {
-              const buildingId = building.id
-              weeklyData[buildingId] = {}
+            const buildingMealPlanAssignment = assignmentsData.find(
+              (s) => s.companyId === company.id && s.buildingId === buildingId
+            )
 
-              DAYS.forEach((day) => { weeklyData[buildingId][day] = [] })
-
-              const buildingMealPlanAssignment = assignmentsData.find(
-                (s) => s.companyId === company.id && s.buildingId === buildingId
-              )
-
-              if (buildingMealPlanAssignment && buildingMealPlanAssignment.weekStructure) {
-                weeklyData[buildingId] = buildingMealPlanAssignment.weekStructure
-                if (buildingMealPlanAssignment.dailyMG) {
-                  mgData[buildingId] = buildingMealPlanAssignment.dailyMG
-                }
+            if (buildingMealPlanAssignment && buildingMealPlanAssignment.weekStructure) {
+              weeklyData[buildingId] = buildingMealPlanAssignment.weekStructure
+              if (buildingMealPlanAssignment.dailyMG) {
+                mgData[buildingId] = buildingMealPlanAssignment.dailyMG
               }
             }
           }
+        }
 
-          setAllCompaniesWithBuildings(data)
-          setAllBuildingsWeeklyStructure(weeklyData)
-          setAllBuildingsDailyMG(mgData)
-          setIsLoadingAllData(false)
-        })
+        setAllCompaniesWithBuildings(data)
+        setAllBuildingsWeeklyStructure(weeklyData)
+        setAllBuildingsDailyMG(mgData)
       } catch (error) {
-        console.error("Error setting up View All live listener:", error)
-        setIsLoadingAllData(false)
+        console.error("Error loading View All assignments:", error)
+      } finally {
+        if (!cancelled) setIsLoadingAllData(false)
       }
     }
 
     fetchAllLive()
 
     return () => {
-      if (unsubscribeAssignments) unsubscribeAssignments()
+      cancelled = true
     }
   }, [isViewAllModalOpen, companies])
 
@@ -970,16 +962,10 @@ export default function MealPlanStructurePage() {
         toast({ title: "Request Submitted", description: "Changes sent to vendor for approval." });
       } else {
         if (currentAssignmentId) {
-          await updateDoc(doc(db, "mealPlanStructureAssignments", currentAssignmentId), {
-            ...structureData,
-            updatedAt: new Date(),
-          })
+          await phase3UpdateDoc("mealPlanStructureAssignments", currentAssignmentId, structureData)
         } else {
-          await addDoc(collection(db, "mealPlanStructureAssignments"), {
-            ...structureData,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          })
+          const newId = await phase3AddDoc("mealPlanStructureAssignments", structureData)
+          setCurrentAssignmentId(newId)
         }
 
         toast({ title: "Success", description: "Structure saved successfully" })
@@ -1024,16 +1010,9 @@ export default function MealPlanStructurePage() {
         )
 
         if (existingStructure) {
-          await updateDoc(doc(db, "mealPlanStructureAssignments", existingStructure.id), {
-            ...structureData,
-            updatedAt: new Date(),
-          })
+          await phase3UpdateDoc("mealPlanStructureAssignments", existingStructure.id, structureData)
         } else {
-          await addDoc(collection(db, "mealPlanStructureAssignments"), {
-            ...structureData,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          })
+          await phase3AddDoc("mealPlanStructureAssignments", structureData)
         }
       }
 

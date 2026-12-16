@@ -3,8 +3,9 @@
 
 import { useAuth } from "@/hooks/use-auth";
 import { useEffect, useState } from "react";
-import { doc, onSnapshot, getDoc, collection, getDocs, query, orderBy } from "firebase/firestore";
-import { db } from "@/lib/firebase";
+import { phase3GetDoc } from "@/lib/legacy-phase3-client";
+import { phase4GetDoc, toSafeDate } from "@/lib/legacy-phase4-client";
+import { subscribeSseTopics } from "@/lib/realtime-sse-client";
 import { Clock, Briefcase, AlertTriangle, ShieldAlert, Coffee } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -59,18 +60,15 @@ export function SessionTimeTracker() {
         if (assignment.cafeteriaId === 'global') {
           // Fetch global shift
           try {
-            const globalDoc = await getDoc(doc(db, "global_shifts", assignment.shiftId));
-            if (globalDoc.exists()) {
-              const shiftDef = globalDoc.data();
-              if (shiftDef && shiftDef.startTime && shiftDef.endTime) {
-                const [startH, startM] = shiftDef.startTime.split(':').map(Number);
-                const [endH, endM] = shiftDef.endTime.split(':').map(Number);
-                
-                let durationMinutes = (endH * 60 + endM) - (startH * 60 + startM);
-                if (durationMinutes < 0) durationMinutes += 24 * 60; // Crosses midnight
-                
-                totalSecondsForToday += (durationMinutes * 60);
-              }
+            const shiftDef = await phase4GetDoc<any>("global_shifts", assignment.shiftId);
+            if (shiftDef && shiftDef.startTime && shiftDef.endTime) {
+              const [startH, startM] = shiftDef.startTime.split(':').map(Number);
+              const [endH, endM] = shiftDef.endTime.split(':').map(Number);
+
+              let durationMinutes = (endH * 60 + endM) - (startH * 60 + startM);
+              if (durationMinutes < 0) durationMinutes += 24 * 60; // Crosses midnight
+
+              totalSecondsForToday += (durationMinutes * 60);
             }
           } catch (err) {
             console.error("Error fetching global shift config", err);
@@ -78,9 +76,8 @@ export function SessionTimeTracker() {
         } else {
           // Fetch the shift definition from the cafeteria
           try {
-            const cafeDoc = await getDoc(doc(db, "cafetarias", assignment.cafeteriaId));
-            if (cafeDoc.exists()) {
-              const cafeData = cafeDoc.data();
+            const cafeData = await phase3GetDoc<any>("cafetarias", assignment.cafeteriaId);
+            if (cafeData) {
               const shiftDef = (cafeData.shifts || []).find((s: any) => s.id === assignment.shiftId);
               
               if (shiftDef && shiftDef.startTime && shiftDef.endTime) {
@@ -112,25 +109,28 @@ export function SessionTimeTracker() {
       return;
     }
 
-    const unsubscribe = onSnapshot(
-      doc(db, "login_sessions", loginSessionId),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          if (data.loginAt) {
-            setStartTime(data.loginAt.toDate());
-          }
-          if (data.activeBreak) {
-            setActiveBreak(data.activeBreak);
-          } else {
-            setActiveBreak(null);
-          }
-        }
-      },
-      (error) => console.error("SessionTimeTracker: Error", error)
-    );
+    let active = true;
+    const syncSessionState = async () => {
+      try {
+        const data = await phase4GetDoc<any>("login_sessions", loginSessionId);
+        if (!active || !data) return;
+        const parsedLogin = toSafeDate(data.loginAt);
+        if (parsedLogin) setStartTime(parsedLogin);
+        setActiveBreak(data.activeBreak || null);
+      } catch (error) {
+        console.error("SessionTimeTracker: Error", error);
+      }
+    };
 
-    return () => unsubscribe();
+    syncSessionState();
+    const unsubSse = subscribeSseTopics("session", syncSessionState);
+    const poll = setInterval(syncSessionState, 60000);
+
+    return () => {
+      active = false;
+      unsubSse();
+      clearInterval(poll);
+    };
   }, [loginSessionId]);
 
   useEffect(() => {
@@ -228,7 +228,11 @@ export function SessionTimeTracker() {
            size="sm" 
            variant="outline" 
            className="h-6 text-xs bg-white text-amber-700 border-amber-200 hover:bg-amber-100 px-2"
-           onClick={() => loginSessionService.endBreak(loginSessionId, activeBreak)}
+           onClick={async () => {
+             const ending = activeBreak;
+             setActiveBreak(null);
+             await loginSessionService.endBreak(loginSessionId, ending);
+           }}
          >
            End Break
          </Button>
@@ -302,7 +306,14 @@ export function SessionTimeTracker() {
               <DropdownMenuItem 
                 key={b.name} 
                 className="cursor-pointer"
-                onClick={() => loginSessionService.startBreak(loginSessionId, b.name, b.durationMinutes)}
+                onClick={async () => {
+                  await loginSessionService.startBreak(loginSessionId, b.name, b.durationMinutes);
+                  setActiveBreak({
+                    name: b.name,
+                    startedAt: new Date().toISOString(),
+                    durationMinutes: b.durationMinutes,
+                  });
+                }}
               >
                 <Coffee className="h-3 w-3 mr-2 text-amber-600" />
                 {b.name} <span className="text-gray-400 ml-1">({b.durationMinutes}m)</span>

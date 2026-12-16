@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server"
 import OpenAI from "openai"
-import { doc, getDoc, setDoc, collection, addDoc, serverTimestamp, getDocs } from "firebase/firestore"
+import { doc, getDoc, setDoc, collection, addDoc, serverTimestamp } from "firebase/firestore"
 import { db } from "@/lib/firebase"
+import { getPhase3Doc, listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service"
 
 export const runtime = "nodejs"
 export const maxDuration = 300
@@ -43,26 +44,23 @@ export async function POST(req: Request) {
     }
 
     // --- Fetch reference data ---
-    const [mealPlansSnap, subMealPlansSnap, menuItemsSnap, structAssignSnap] = await Promise.all([
-      getDocs(collection(db, "mealPlans")),
-      getDocs(collection(db, "subMealPlans")),
-      getDocs(collection(db, "menuItems")),
-      getDocs(collection(db, "mealPlanStructureAssignments")),
+    const [mealPlansRaw, subMealPlansRaw, menuItemsRaw, structAssignRaw] = await Promise.all([
+      listPhase3Docs("mealPlans"),
+      listPhase3Docs("subMealPlans"),
+      listPhase3Docs("menuItems"),
+      listPhase3Docs("mealPlanStructureAssignments"),
     ])
 
-    const mealPlans = mealPlansSnap.docs
-      .map(d => ({ id: d.id, ...(d.data() as any) }))
+    const mealPlans = mealPlansRaw
       .filter((mp: any) => mp.status === "active")
 
-    const subMealPlans = subMealPlansSnap.docs
-      .map(d => ({ id: d.id, ...(d.data() as any) }))
+    const subMealPlans = subMealPlansRaw
       .filter((smp: any) => smp.status === "active")
 
-    const menuItems = menuItemsSnap.docs
-      .map(d => ({ id: d.id, name: (d.data() as any).name, category: (d.data() as any).category }))
+    const menuItems = menuItemsRaw
+      .map((d: any) => ({ id: d.id, name: d.name, category: d.category }))
 
-    const activeStructAssignments = structAssignSnap.docs
-      .map(d => ({ id: d.id, ...(d.data() as any) }))
+    const activeStructAssignments = structAssignRaw
       .filter((a: any) => a.status === "active" || a.status === undefined)
 
     // Detect all active choices across companies, services, and days
@@ -164,15 +162,13 @@ export async function POST(req: Request) {
     }
 
     if (includeDbMenus) {
-      const companyMenusSnap = await getDocs(collection(db, "companyMenus"))
-      const dbMenus = companyMenusSnap.docs.map(d => d.data())
+      const [dbMenus, combinedMenus, structAssignAll] = await Promise.all([
+        listPhase3Docs("companyMenus"),
+        listPhase3Docs("combinedMenus"),
+        listPhase3Docs("mealPlanStructureAssignments"),
+      ])
 
-      const combinedMenusSnap = await getDocs(collection(db, "combinedMenus"))
-      const combinedMenus = combinedMenusSnap.docs.map(d => d.data())
-
-      const structAssignSnap = await getDocs(collection(db, "mealPlanStructureAssignments"))
-      const structAssignments = structAssignSnap.docs
-        .map(d => ({ id: d.id, ...(d.data() as any) }))
+      const structAssignments = structAssignAll
         .filter((a: any) => a.status === "active")
 
       const filterMenuData = (menuData: any) => {
@@ -309,11 +305,11 @@ export async function POST(req: Request) {
     if (effectiveCompanyIds.length > 0) {
       try {
         const compDocs = await Promise.all(
-          effectiveCompanyIds.map(cId => getDoc(doc(db, "companies", cId)))
+          effectiveCompanyIds.map(cId => getPhase3Doc("companies", cId))
         )
         const compNames = compDocs
-          .filter(d => d.exists())
-          .map(d => (d.data() as any).name)
+          .filter(Boolean)
+          .map((d: any) => d.name)
           .filter(Boolean)
 
         if (compNames.length > 0) {

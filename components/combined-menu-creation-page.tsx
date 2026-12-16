@@ -8,8 +8,7 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Calendar, Save, X, Maximize2, Search, Loader2 } from "lucide-react"
 import { toast } from "@/hooks/use-toast"
-import { collection, addDoc, getDocs, serverTimestamp } from "firebase/firestore"
-import { db } from "@/lib/firebase"
+import { phase3AddDoc, phase3GetDocs } from "@/lib/legacy-phase3-client"
 import {
   servicesService,
   mealPlansService,
@@ -48,35 +47,20 @@ interface CombinedMenuData {
 
 const menuItemsService = {
   async getAll(): Promise<MenuItem[]> {
-    const snapshot = await getDocs(collection(db, "menuItems"))
-    return snapshot.docs.map(
-      (doc) =>
-        ({
-          id: doc.id,
-          ...doc.data(),
-        }) as MenuItem,
-    )
+    return phase3GetDocs<MenuItem>("menuItems")
   },
 }
 
 const combinedMenusService = {
   async add(data: any) {
-    const docRef = await addDoc(collection(db, "combinedMenus"), {
-      ...data,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-    return { id: docRef.id }
+    const id = await phase3AddDoc("combinedMenus", data)
+    return { id }
   },
 }
 
 const companyMenusService = {
   async add(data: any) {
-    await addDoc(collection(db, "companyMenus"), {
-      ...data,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
+    await phase3AddDoc("companyMenus", data)
   },
 }
 
