@@ -443,6 +443,9 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
  */
 export async function ensureSystemRolesSeeded(): Promise<Map<string, string>> {
   return withSystemTx(async (tx) => {
+    // Several instances boot at once (serverless, dev workers): seed one at a time.
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext('inhousefm.seed_system_roles'))");
+
     const slugToId = new Map<string, string>();
     const existing = await tx.query<{ id: string; slug: string }>(
       "SELECT id, slug FROM core_iam.roles WHERE tenant_id IS NULL"
@@ -454,12 +457,18 @@ export async function ensureSystemRolesSeeded(): Promise<Map<string, string>> {
     for (const [slug, spec] of Object.entries(SYSTEM_ROLE_TEMPLATES)) {
       let roleId = slugToId.get(slug);
       if (!roleId) {
-        roleId = uuidv7();
+        // roles_system_slug_key (0027) makes a concurrent duplicate impossible; re-read the winner.
         await tx.query(
           `INSERT INTO core_iam.roles (id, tenant_id, name, slug, org_type_scope, is_system)
-           VALUES ($1, NULL, $2, $3, $4, true)`,
-          [roleId, spec.name, slug, spec.orgType]
+           VALUES ($1, NULL, $2, $3, $4, true)
+           ON CONFLICT (slug) WHERE tenant_id IS NULL DO NOTHING`,
+          [uuidv7(), spec.name, slug, spec.orgType]
         );
+        const row = await tx.query<{ id: string }>(
+          "SELECT id FROM core_iam.roles WHERE tenant_id IS NULL AND slug = $1",
+          [slug]
+        );
+        roleId = row.rows[0].id;
         slugToId.set(slug, roleId);
       }
 

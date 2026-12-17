@@ -110,12 +110,17 @@ export async function seedSystemPermissionSets(tx: SqlClient, roleSlugToId: Map<
   for (const [slug, spec] of Object.entries(SYSTEM_PERMISSION_SETS)) {
     let setId = setIds.get(slug);
     if (!setId) {
-      setId = uuidv7();
       await tx.query(
         `INSERT INTO core_iam.permission_sets (id, tenant_id, slug, name, description, is_system)
-         VALUES ($1, NULL, $2, $3, $4, true)`,
-        [setId, slug, spec.name, spec.description]
+         VALUES ($1, NULL, $2, $3, $4, true)
+         ON CONFLICT DO NOTHING`,
+        [uuidv7(), slug, spec.name, spec.description]
       );
+      const row = await tx.query<{ id: string }>(
+        "SELECT id FROM core_iam.permission_sets WHERE tenant_id IS NULL AND slug = $1",
+        [slug]
+      );
+      setId = row.rows[0].id;
       setIds.set(slug, setId);
     }
     for (const key of spec.permissions) {

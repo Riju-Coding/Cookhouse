@@ -149,6 +149,23 @@ describe("Stock permission enforcement (pre-launch)", () => {
     }
   });
 
+  it("system roles stay unique per slug across repeated seeding", async () => {
+    await Promise.all([ensureSystemRolesSeeded(), ensureSystemRolesSeeded()]);
+    const dups = await withSystemTx((tx) =>
+      tx.query("SELECT slug FROM core_iam.roles WHERE tenant_id IS NULL GROUP BY slug HAVING count(*) > 1")
+    );
+    expect(dups.rows).toEqual([]);
+
+    await expect(
+      withSystemTx((tx) =>
+        tx.query(
+          `INSERT INTO core_iam.roles (id, tenant_id, name, slug, org_type_scope, is_system)
+           VALUES ('01900000-0000-7000-8000-0000000002f1', NULL, 'Copy', 'vendor_store_keeper', 'VENDOR', true)`
+        )
+      )
+    ).rejects.toThrow();
+  });
+
   it("the stock page appears in the menu exactly when a stock view permission is held", async () => {
     expect(routesForPermissions(new Set(["stock.ledger:view"]))).toContain("/admin/stock-management");
     expect(routesForPermissions(new Set(["org.location:read"]))).not.toContain("/admin/stock-management");
