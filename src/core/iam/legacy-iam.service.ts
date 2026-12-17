@@ -5,6 +5,7 @@ import { resolveTenantContextFromToken } from "@/src/core/iam/auth.service";
 import { verifyFirebaseIdTokenServer } from "@/src/core/iam/firebase-bridge";
 import { ACCESS_COOKIE_NAME, CSRF_COOKIE_NAME } from "@/src/core/http/handler";
 import { uuidv7 } from "@/src/core/security/crypto";
+import { loadUserPermissionsAcrossMemberships, routesForPermissions } from "@/src/core/iam/permission-catalog";
 
 export type LegacyUserType = "super_admin" | "vendor_staff" | "company_user" | "employee";
 
@@ -79,9 +80,25 @@ export interface LegacyCallerContext {
   isAdminManager: boolean;
   vendorId: string;
   companyIds: string[];
+  /**
+   * Effective core permissions (role permissions + permission sets + unexpired grants).
+   * Cookie sessions: the active organization. Firebase sessions: all active memberships.
+   */
+  permissions?: ReadonlySet<string>;
 }
 
 const SUPER_ADMIN_EMAIL = "it-team@cookhouse.in";
+
+/** Super admins can do everything; everyone else needs the permission explicitly. */
+export function callerCan(caller: LegacyCallerContext, permissionKey: string): boolean {
+  return caller.isSuperAdmin || Boolean(caller.permissions?.has(permissionKey));
+}
+
+export function assertCallerCan(caller: LegacyCallerContext, permissionKey: string): void {
+  if (!callerCan(caller, permissionKey)) {
+    throw new ForbiddenError(`You do not have permission for this action (${permissionKey}).`, "MISSING_PERMISSION");
+  }
+}
 
 const FLAG_KEYS = [
   "canApproveRequests",
@@ -315,6 +332,7 @@ export async function resolveLegacyCaller(
   let matchedCoreUserId: string | null = null;
   let matchedFirebaseUid: string | null = null;
   let isPlatformAdminToken = false;
+  let tokenPermissions: ReadonlySet<string> | null = null;
 
   // 1. Try INhouseFM session token (Bearer or cookie)
   const inhouseToken = cookieToken || bearer;
@@ -326,6 +344,7 @@ export async function resolveLegacyCaller(
       });
       matchedCoreUserId = ctx.userId;
       isPlatformAdminToken = ctx.roleSlugs.includes("platform_super_admin");
+      tokenPermissions = ctx.permissions;
     } catch {
       if (!bearer) {
         throw new UnauthorizedError("Invalid or expired session.");
@@ -387,8 +406,13 @@ export async function resolveLegacyCaller(
       ) ||
       Boolean(legacy?.flags?.canApproveRequests);
 
+    const coreUserId: string | null = matchedCoreUserId ?? legacy?.core_user_id ?? null;
+    const permissions =
+      tokenPermissions ?? (coreUserId ? await loadUserPermissionsAcrossMemberships(tx, coreUserId) : new Set<string>());
+
     return {
-      coreUserId: matchedCoreUserId ?? legacy?.core_user_id ?? null,
+      coreUserId,
+      permissions,
       legacyUserId: legacy?.legacy_fs_id || matchedCoreUserId || matchedFirebaseUid || "",
       email,
       userType,
@@ -465,6 +489,9 @@ export async function getLegacySessionProfile(caller: LegacyCallerContext) {
     if (profile.canApproveStructureRequests === true) permissions["CAN_APPROVE_STRUCTURE_REQUESTS"] = true;
     if (profile.canApproveRequests === true) permissions["CAN_APPROVE_REQUESTS"] = true;
 
+    // Core permission keys (e.g. "stock.purchase:create") so the UI can show only allowed actions.
+    for (const key of caller.permissions ?? []) permissions[key] = true;
+
     profile.permissions = permissions;
 
     const isSuperAdmin =
@@ -510,6 +537,13 @@ export async function getLegacySessionProfile(caller: LegacyCallerContext) {
         routes.add("/admin");
         allowedRoutes = Array.from(routes);
       }
+    }
+
+    if (!isSuperAdmin && caller.permissions) {
+      const merged = new Set(allowedRoutes);
+      for (const route of routesForPermissions(caller.permissions)) merged.add(route);
+      merged.add("/admin");
+      allowedRoutes = Array.from(merged);
     }
 
     return { profile, allowedRoutes, isSuperAdmin };

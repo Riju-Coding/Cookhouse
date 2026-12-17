@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { withLegacyIamHandler } from "@/src/core/iam/legacy-http";
+import { UnauthorizedError } from "@/src/core/errors/problem";
+import { assertStockViewer, assertStockWriter } from "@/src/modules/vendor-erp/stock-access";
 import {
   getCachedStockLedger,
   getCachedStockWorkspace,
@@ -7,7 +9,9 @@ import {
   searchCachedStockIngredients,
 } from "@/src/modules/vendor-erp/stock-cache.service";
 
-export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req }) => {
+export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
+  if (!caller) throw new UnauthorizedError("Authentication required");
+  assertStockViewer(caller);
   const sp = req.nextUrl.searchParams;
   const mode = sp.get("mode") || "workspace";
   const forceRefresh = sp.get("refresh") === "1" || sp.get("refresh") === "true";
@@ -44,7 +48,9 @@ export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req }) =
   return NextResponse.json(result);
 });
 
-export const POST = withLegacyIamHandler({ requireAuth: true }, async ({ req }) => {
+export const POST = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
+  if (!caller) throw new UnauthorizedError("Authentication required");
+  assertStockWriter(caller);
   const body = await req.json().catch(() => ({}));
   await invalidateStockCache();
   if (body?.action === "warm") {

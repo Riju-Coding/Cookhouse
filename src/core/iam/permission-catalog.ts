@@ -42,18 +42,54 @@ export const SYSTEM_PERMISSION_SETS: Record<string, { name: string; description:
       "stock.ledger:view",
       "stock.import:run",
       "stock.report:export",
+      "stock.department:manage",
     ],
   },
 };
 
-/** Which permission sets each system role template includes. */
+/**
+ * Which permission sets each system role template includes. Stock access comes only from
+ * the dedicated stock roles (and owner / procurement): broad roles such as Kitchen Manager
+ * are held by most vendor staff and must not carry stock costs or edit rights.
+ */
 export const SYSTEM_ROLE_PERMISSION_SETS: Record<string, string[]> = {
   vendor_owner: ["stock_controller"],
   vendor_procurement_accounts: ["stock_controller"],
-  vendor_kitchen_manager: ["stock_store_keeper"],
-  vendor_executive_chef: ["stock_viewer"],
-  vendor_site_supervisor: ["stock_viewer"],
+  vendor_stock_controller: ["stock_controller"],
+  vendor_store_keeper: ["stock_store_keeper"],
+  vendor_stock_viewer: ["stock_viewer"],
 };
+
+/**
+ * Admin pages unlocked by a permission. The menu (allowedRoutes) is derived from these
+ * for non-super-admin users, so a page appears exactly when its view permission is held.
+ */
+export const PERMISSION_ROUTES: ReadonlyArray<{ route: string; anyOf: readonly string[] }> = [
+  {
+    route: "/admin/stock-management",
+    anyOf: ["stock.ledger:view", "stock.purchase:view", "stock.issue:view", "stock.opening:view"],
+  },
+];
+
+export function routesForPermissions(permissions: ReadonlySet<string>): string[] {
+  return PERMISSION_ROUTES.filter((r) => r.anyOf.some((k) => permissions.has(k))).map((r) => r.route);
+}
+
+/** Union of effective permissions over every ACTIVE membership of a user (all organizations). */
+export async function loadUserPermissionsAcrossMemberships(tx: SqlClient, userId: string): Promise<Set<string>> {
+  const memberships = await tx.query<{ id: string }>(
+    `SELECT m.id FROM core_iam.org_memberships m
+     JOIN core_tenancy.organizations o ON o.id = m.tenant_id
+     WHERE m.user_id = $1 AND m.status = 'ACTIVE' AND o.status = 'ACTIVE'`,
+    [userId]
+  );
+  const all = new Set<string>();
+  for (const m of memberships.rows) {
+    const { permissions } = await loadEffectivePermissions(tx, m.id);
+    for (const p of permissions) all.add(p);
+  }
+  return all;
+}
 
 /** The platform super admin role holds every permission in the catalog, current and future. */
 export const FULL_ACCESS_ROLE_SLUG = "platform_super_admin";

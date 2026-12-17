@@ -7,6 +7,19 @@ function readCsrfCookie(): string {
   return match ? decodeURIComponent(match[1]) : "";
 }
 
+/** API error that keeps the HTTP status, so callers can tell "access denied" from "server down". */
+export class LegacyApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message)
+    this.name = "LegacyApiError"
+  }
+}
+
+/** True when the server refused the caller (signed out or missing permission): never fall back to Firestore. */
+export function isAccessDeniedError(err: unknown): boolean {
+  return err instanceof LegacyApiError && (err.status === 401 || err.status === 403)
+}
+
 /**
  * Browser fetch helper for Phase 1 Cloud SQL IAM APIs.
  * Sends INhouseFM HTTP-only session cookies (+ double-submit CSRF token)
@@ -40,7 +53,7 @@ export async function legacyIamFetch<T = any>(path: string, init: RequestInit = 
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.detail || errBody.title || `IAM API failed (${res.status})`);
+    throw new LegacyApiError(errBody.detail || errBody.title || `IAM API failed (${res.status})`, res.status, errBody.code);
   }
   recordLegacyCacheMeta(path, res.headers);
   return (await res.json()) as T;

@@ -12,7 +12,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore"
 import { db } from "../firebase"
-import { bestEffortMirror, legacyIamFetch } from "../legacy-iam-client"
+import { bestEffortMirror, isAccessDeniedError, legacyIamFetch } from "../legacy-iam-client"
 import { phase3GetDoc } from "../legacy-phase3-client"
 import {
   ingredientsService,
@@ -144,7 +144,8 @@ export const stockService = {
           },
         }
       }
-    } catch {
+    } catch (err) {
+      if (isAccessDeniedError(err)) throw err
       // Fallback transparently to direct Firestore load
     }
     const dataset = await this.loadWorkspaceDataset()
@@ -205,6 +206,7 @@ export const stockService = {
         const res = await legacyIamFetch<{ dataset: StockWorkspaceDataset }>("/api/v1/stock/legacy")
         if (res?.dataset) return res.dataset
       } catch (err) {
+        if (isAccessDeniedError(err)) throw err
         console.warn("[Phase2 SQL] Falling back to Firestore loadWorkspaceDataset:", err)
       }
     }
@@ -509,6 +511,10 @@ export const stockService = {
         handlers.onCompanies?.(ds.companies || [])
         handlers.onBuildings?.(ds.buildings || [])
       } catch (err: any) {
+        if (isAccessDeniedError(err)) {
+          handlers.onError?.(err)
+          return
+        }
         if (!fallbackActive) {
           console.warn("[Phase2 SQL] subscribeLiveLedgers falling back to Firestore:", err)
           attachFirestoreFallback()

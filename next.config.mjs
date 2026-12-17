@@ -1,6 +1,10 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  
+  experimental: {
+    // Loaded at runtime by the Cloud SQL pool; keep out of the webpack server bundle.
+    serverComponentsExternalPackages: ["@google-cloud/cloud-sql-connector", "google-auth-library"],
+  },
+
   eslint: {
     ignoreDuringBuilds: true,
   },

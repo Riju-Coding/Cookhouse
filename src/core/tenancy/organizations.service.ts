@@ -419,6 +419,23 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "hrms.attendance:self",
     ],
   },
+  // Dedicated stock roles: their stock permissions come from permission sets
+  // (see SYSTEM_ROLE_PERMISSION_SETS in src/core/iam/permission-catalog.ts).
+  vendor_stock_viewer: {
+    name: "Stock Viewer",
+    orgType: "VENDOR",
+    permissions: ["org.location:read"],
+  },
+  vendor_store_keeper: {
+    name: "Store Keeper",
+    orgType: "VENDOR",
+    permissions: ["org.location:read"],
+  },
+  vendor_stock_controller: {
+    name: "Stock Controller",
+    orgType: "VENDOR",
+    permissions: ["org.location:read"],
+  },
 };
 
 /**

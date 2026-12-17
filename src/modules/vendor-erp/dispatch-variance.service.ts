@@ -8,8 +8,8 @@ import {
 import { cacheDeleteByPrefix } from "@/src/core/cache/redis-cache";
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
-import { ForbiddenError, ValidationError } from "@/src/core/errors/problem";
-import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
+import { ValidationError } from "@/src/core/errors/problem";
+import { assertCallerCan, type LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
 import { publishLiveEvent } from "@/src/core/realtime/event-bus";
 import { listPhase3Docs } from "@/src/modules/client-meal/legacy-phase3.service";
 import { getLegacyStockWorkspaceDataset } from "@/src/modules/vendor-erp/legacy-erp-stock.service";
@@ -50,19 +50,9 @@ export interface DispatchVarianceReport {
   committedConsumptions?: { count: number; ids: string[] };
 }
 
+/** Reading variance needs the stock ledger; committing it records consumption issues. */
 function assertVarianceAccess(caller: LegacyCallerContext, isWrite: boolean): void {
-  if (
-    caller.isSuperAdmin ||
-    caller.isAdminManager ||
-    caller.userType === "super_admin" ||
-    caller.userType === "vendor_staff"
-  ) {
-    return;
-  }
-  if (!isWrite && caller.userType === "company_user") {
-    return;
-  }
-  throw new ForbiddenError("Vendor or Super Admin permissions are required for stock variance operations.");
+  assertCallerCan(caller, isWrite ? "stock.issue:create" : "stock.ledger:view");
 }
 
 function normalizeIsoDate(val: unknown): string {

@@ -11,6 +11,16 @@ const EnvSchema = z.object({
     .string()
     .transform((v) => v !== "false")
     .default("false"),
+  // Max Postgres connections per server instance. Keep small (e.g. 5) on serverless hosts.
+  INHOUSE_DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(20),
+  // Cloud SQL Node.js connector (no IP allow-list): "project:region:instance"
+  INHOUSE_CLOUDSQL_INSTANCE: z
+    .string()
+    .regex(/^[^:\s]+:[^:\s]+:[^:\s]+$/, "Use the instance connection name: project:region:instance")
+    .optional(),
+  INHOUSE_CLOUDSQL_IP_TYPE: z.enum(["PUBLIC", "PRIVATE", "PSC"]).default("PUBLIC"),
+  // Service account key JSON (one line) with the Cloud SQL Client role; omit to use ADC.
+  INHOUSE_CLOUDSQL_CREDENTIALS_JSON: z.string().optional(),
   REDIS_URL: z.string().optional(),
   ATTENDANCE_SMTP_PASS: z.string().optional(),
   NEXT_PUBLIC_DISABLE_FIRESTORE_MIRROR: z

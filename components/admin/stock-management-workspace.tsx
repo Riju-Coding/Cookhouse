@@ -123,7 +123,26 @@ function fmtQty(val: number): string {
 }
 
 export function StockManagementWorkspace() {
-  const { userProfile } = useAuth()
+  const { userProfile, hasPermission } = useAuth()
+  // What this user may do. The server enforces the same permissions; this only hides what would fail.
+  const can = useMemo(
+    () => ({
+      editOpening: hasPermission("stock.opening:edit"),
+      createPurchase: hasPermission("stock.purchase:create"),
+      deletePurchase: hasPermission("stock.purchase:delete"),
+      createIssue: hasPermission("stock.issue:create"),
+      manageDepartments: hasPermission("stock.department:manage"),
+      importWorkbook: hasPermission("stock.import:run"),
+      exportReports: hasPermission("stock.report:export"),
+    }),
+    [hasPermission]
+  )
+  const allowed = (permitted: boolean, action: string): boolean => {
+    if (!permitted) {
+      toast({ title: "Not allowed", description: `Your role cannot ${action}.`, variant: "destructive" })
+    }
+    return permitted
+  }
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [cacheMeta, setCacheMeta] = useState<{
@@ -547,6 +566,7 @@ export function StockManagementWorkspace() {
   // ─── Action Handlers ───────────────────────────────────────────────────────
   const handleAddPurchase = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!allowed(can.createPurchase, "record purchases")) return
     const ing = ingredientsById.get(purchIngId)
     if (!ing || !purchConverted || purchConverted.qty <= 0) {
       toast({ title: "Enter ingredient & quantity", variant: "destructive" })
@@ -585,6 +605,7 @@ export function StockManagementWorkspace() {
 
   const handleAddIssue = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!allowed(can.createIssue, "record issues")) return
     const ing = ingredientsById.get(issueIngId)
     if (!ing || !issueConverted || issueConverted.qty <= 0) {
       toast({ title: "Enter ingredient & quantity", variant: "destructive" })
@@ -713,6 +734,7 @@ export function StockManagementWorkspace() {
 
   const handleAddDepartment = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!allowed(can.manageDepartments, "manage departments")) return
     const cleanName = newDeptName.trim()
     if (!cleanName) {
       toast({ title: "Enter a department or kitchen name", variant: "destructive" })
@@ -763,6 +785,7 @@ export function StockManagementWorkspace() {
 
   const handleSaveOpening = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!allowed(can.editOpening, "change opening stock")) return
     const ing = ingredientsById.get(openIngId)
     const qty = Number(openQty)
     if (!ing || !Number.isFinite(qty) || qty < 0) {
@@ -799,6 +822,7 @@ export function StockManagementWorkspace() {
   }
 
   const handleCarryForwardClosing = async () => {
+    if (!allowed(can.editOpening, "change opening stock")) return
     const nextDate = addDaysIso(toDate, 1)
     const eligible = ledger.rows.filter((r) => carryIncludeZeros || Math.abs(r.closingQty) > 0.0001)
     if (eligible.length === 0) {
@@ -865,6 +889,7 @@ export function StockManagementWorkspace() {
   }
 
   const handleImportDispatchDraft = async () => {
+    if (!allowed(can.createIssue, "record issues")) return
     if (!dispatchPreview || dispatchPreview.length === 0) return
     setImportingDispatch(true)
     try {
@@ -902,6 +927,7 @@ export function StockManagementWorkspace() {
   }
 
   const handleExportExcel = async () => {
+    if (!allowed(can.exportReports, "export stock reports")) return
     setExporting(true)
     try {
       await downloadStockReportExcel({
@@ -958,6 +984,7 @@ export function StockManagementWorkspace() {
   }
 
   const handleGenerateDateWiseSheet = async () => {
+    if (!allowed(can.exportReports, "export stock reports")) return
     setExportingDateWise(true)
     try {
       const targetDate = toDate || fromDate || todayIso()
@@ -1101,6 +1128,7 @@ export function StockManagementWorkspace() {
   }, [dataset.snapshots, openSearch])
 
   const openImport = (mode: StockImportMode) => {
+    if (!allowed(can.importWorkbook, "import workbooks")) return
     setImportMode(mode)
     setImportOpen(true)
   }
@@ -1264,19 +1292,25 @@ export function StockManagementWorkspace() {
             <RefreshCw className={`h-4 w-4 mr-1.5 ${refreshing ? "animate-spin" : ""}`} />
             Refresh
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setCarryForwardModalOpen(true)}>
-            <ArrowRightLeft className="h-4 w-4 mr-1.5 text-indigo-600" />
-            Carry Closing → Opening
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => openImport("workbook")}
-            className="border-indigo-200 text-indigo-700 hover:bg-indigo-50"
-          >
-            <Upload className="h-4 w-4 mr-1.5" />
-            Upload Workbook
-          </Button>
+          {can.editOpening && (
+            <Button variant="outline" size="sm" onClick={() => setCarryForwardModalOpen(true)}>
+              <ArrowRightLeft className="h-4 w-4 mr-1.5 text-indigo-600" />
+              Carry Closing → Opening
+            </Button>
+          )}
+          {can.importWorkbook && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => openImport("workbook")}
+              className="border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+            >
+              <Upload className="h-4 w-4 mr-1.5" />
+              Upload Workbook
+            </Button>
+          )}
+          {can.exportReports && (
+            <>
           <Button
             variant="outline"
             size="sm"
@@ -1304,10 +1338,14 @@ export function StockManagementWorkspace() {
             )}
             Multi-Date Template
           </Button>
-          <Button size="sm" onClick={handleExportExcel} disabled={exporting} className="bg-emerald-700 hover:bg-emerald-800 text-white">
-            {exporting ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Download className="h-4 w-4 mr-1.5" />}
-            Export Excel (Qty + Amount ₹)
-          </Button>
+            </>
+          )}
+          {can.exportReports && (
+            <Button size="sm" onClick={handleExportExcel} disabled={exporting} className="bg-emerald-700 hover:bg-emerald-800 text-white">
+              {exporting ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Download className="h-4 w-4 mr-1.5" />}
+              Export Excel (Qty + Amount ₹)
+            </Button>
+          )}
         </div>
       </div>
 
@@ -2397,9 +2435,16 @@ export function StockManagementWorkspace() {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-rose-600"
+                            disabled={!can.deletePurchase}
+                            title={can.deletePurchase ? "Delete purchase" : "Your role cannot delete purchases"}
                             onClick={async () => {
-                              await stockService.deletePurchase(p.id)
-                              await loadAll(true)
+                              if (!allowed(can.deletePurchase, "delete purchases")) return
+                              try {
+                                await stockService.deletePurchase(p.id)
+                                await loadAll(true)
+                              } catch (err: any) {
+                                toast({ title: "Delete failed", description: err?.message, variant: "destructive" })
+                              }
                             }}
                           >
                             <Trash2 className="h-3.5 w-3.5" />

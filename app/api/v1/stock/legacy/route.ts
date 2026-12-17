@@ -19,9 +19,11 @@ import {
   upsertLegacyOpeningSnapshots,
 } from "@/src/modules/vendor-erp/legacy-erp-stock.service";
 import { invalidateStockCache } from "@/src/modules/vendor-erp/stock-cache.service";
+import { assertStockViewer } from "@/src/modules/vendor-erp/stock-access";
 
 export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ caller }) => {
   if (!caller) throw new UnauthorizedError("Authentication required");
+  assertStockViewer(caller);
   const dataset = await getLegacyStockWorkspaceDataset();
   return NextResponse.json({ dataset });
 });

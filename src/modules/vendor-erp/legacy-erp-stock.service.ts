@@ -8,7 +8,7 @@ import {
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import { uuidv7 } from "@/src/core/security/crypto";
-import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
+import { assertCallerCan, type LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
 
 // Same as withSystemTx, but clears the read cache for catalog/ingredient/recipe lists the transaction wrote to, after it commits.
 const withSystemTx = createTrackedSystemTx("phase2");
@@ -545,7 +545,7 @@ export async function createLegacyStockDepartment(
   caller: LegacyCallerContext,
   data: Record<string, unknown>
 ): Promise<Record<string, any>> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.department:manage");
   await ensureCoreDbReady();
   const id = typeof data.id === "string" && data.id.trim() ? data.id.trim() : uuidv7().replace(/-/g, "").slice(0, 20);
   const cleanPayload = { ...data };
@@ -582,7 +582,7 @@ export async function updateLegacyStockDepartment(
   id: string,
   data: Record<string, unknown>
 ): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.department:manage");
   await ensureCoreDbReady();
   const cleanPatch = { ...data };
   delete cleanPatch.id;
@@ -612,7 +612,7 @@ export async function updateLegacyStockDepartment(
 }
 
 export async function deleteLegacyStockDepartment(caller: LegacyCallerContext, id: string): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.department:manage");
   await ensureCoreDbReady();
   await withSystemTx(async (client) => {
     await client.query(`DELETE FROM erp_supply.legacy_stock_departments WHERE legacy_fs_id = $1`, [id]);
@@ -625,7 +625,7 @@ export async function upsertLegacyOpeningSnapshots(
   caller: LegacyCallerContext,
   entries: Array<Record<string, any>>
 ): Promise<{ count: number; ids: string[] }> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.opening:edit");
   await ensureCoreDbReady();
   if (!entries.length) return { count: 0, ids: [] };
   const ids = entries.map((e) => `${toIsoDate(e.effectiveDate)}__${String(e.ingredientId || "")}`);
@@ -666,7 +666,7 @@ export async function upsertLegacyOpeningSnapshots(
 }
 
 export async function deleteLegacyOpeningSnapshot(caller: LegacyCallerContext, id: string): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.opening:edit");
   await ensureCoreDbReady();
   await withSystemTx(async (client) => {
     await client.query(`DELETE FROM erp_supply.legacy_stock_opening_snapshots WHERE legacy_fs_id = $1`, [id]);
@@ -679,7 +679,7 @@ export async function addLegacyPurchasesBatch(
   caller: LegacyCallerContext,
   entries: Array<Record<string, any>>
 ): Promise<{ count: number; ids: string[] }> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.purchase:create");
   await ensureCoreDbReady();
   if (!entries.length) return { count: 0, ids: [] };
   const ids = entries.map((e) =>
@@ -733,7 +733,7 @@ export async function updateLegacyPurchase(
   id: string,
   data: Record<string, any>
 ): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.purchase:edit");
   await ensureCoreDbReady();
   const patch = { ...data };
   delete patch.id;
@@ -773,7 +773,7 @@ export async function updateLegacyPurchase(
 }
 
 export async function deleteLegacyPurchase(caller: LegacyCallerContext, id: string): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.purchase:delete");
   await ensureCoreDbReady();
   await withSystemTx(async (client) => {
     await client.query(`DELETE FROM erp_supply.legacy_stock_purchases WHERE legacy_fs_id = $1`, [id]);
@@ -786,7 +786,7 @@ export async function addLegacyConsumptionsBatch(
   caller: LegacyCallerContext,
   entries: Array<Record<string, any>>
 ): Promise<{ count: number; ids: string[] }> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.issue:create");
   await ensureCoreDbReady();
   if (!entries.length) return { count: 0, ids: [] };
   const ids = entries.map((e) =>
@@ -834,7 +834,7 @@ export async function updateLegacyConsumption(
   id: string,
   data: Record<string, any>
 ): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.issue:edit");
   await ensureCoreDbReady();
   const patch = { ...data };
   delete patch.id;
@@ -870,7 +870,7 @@ export async function updateLegacyConsumption(
 }
 
 export async function deleteLegacyConsumption(caller: LegacyCallerContext, id: string): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.issue:delete");
   await ensureCoreDbReady();
   await withSystemTx(async (client) => {
     await client.query(`DELETE FROM erp_supply.legacy_stock_consumptions WHERE legacy_fs_id = $1`, [id]);
@@ -883,7 +883,7 @@ export async function addLegacyIssuesBatch(
   caller: LegacyCallerContext,
   entries: Array<Record<string, any>>
 ): Promise<{ count: number; ids: string[] }> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.issue:create");
   await ensureCoreDbReady();
   if (!entries.length) return { count: 0, ids: [] };
   const ids = entries.map((e) =>
@@ -953,7 +953,7 @@ export async function updateLegacyIssue(
   id: string,
   data: Record<string, any>
 ): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.issue:edit");
   await ensureCoreDbReady();
   const patch = { ...data };
   delete patch.id;
@@ -1007,7 +1007,7 @@ export async function updateLegacyIssue(
 }
 
 export async function deleteLegacyIssue(caller: LegacyCallerContext, id: string): Promise<void> {
-  assertErpWriteAccess(caller);
+  assertCallerCan(caller, "stock.issue:delete");
   await ensureCoreDbReady();
   await withSystemTx(async (client) => {
     await client.query(`DELETE FROM erp_supply.legacy_stock_issues WHERE legacy_fs_id = $1`, [id]);

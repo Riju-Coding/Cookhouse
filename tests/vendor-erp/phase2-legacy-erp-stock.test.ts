@@ -45,6 +45,17 @@ const vendorCaller: LegacyCallerContext = {
   isAdminManager: false,
   vendorId: "vnd_1",
   companyIds: [],
+  permissions: new Set([
+    "stock.opening:edit",
+    "stock.purchase:create",
+    "stock.purchase:edit",
+    "stock.purchase:delete",
+    "stock.issue:create",
+    "stock.issue:edit",
+    "stock.issue:delete",
+    "stock.ledger:view",
+    "stock.department:manage",
+  ]),
 };
 
 const employeeCaller: LegacyCallerContext = {

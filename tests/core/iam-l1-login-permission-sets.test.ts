@@ -159,8 +159,9 @@ describe("L1: forced password change, password policy and permission sets", () =
     expect(owner.permissions.has("stock.purchase:delete")).toBe(true);
     expect(owner.permissions.has("stock.import:run")).toBe(true);
 
+    // Least privilege (0026): site supervisors get no stock access unless granted.
     const sup = await contextFor(supervisorEmail, NEW_PASSWORD);
-    expect(sup.permissions.has("stock.ledger:view")).toBe(true);
+    expect(sup.permissions.has("stock.ledger:view")).toBe(false);
     expect(sup.permissions.has("stock.purchase:create")).toBe(false);
   });
 

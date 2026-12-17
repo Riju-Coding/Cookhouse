@@ -5,7 +5,8 @@ import { PGlite } from "@electric-sql/pglite";
 import { getEnv } from "@/src/core/config/env";
 import type { QueryResult, QueryResultRow, SqlClient } from "@/src/core/db/types";
 
-let pgPool: Pool | null = null;
+let pgPoolPromise: Promise<Pool> | null = null;
+let cloudSqlConnector: { close(): void } | null = null;
 let pgliteInstance: PGlite | null = null;
 let pgliteLockChain: Promise<void> = Promise.resolve();
 
@@ -67,25 +68,73 @@ export function resolvePgSslConfig(
   return undefined;
 }
 
-export function getPgPool(): Pool {
-  if (pgPool) return pgPool;
+/**
+ * Production Postgres pool. Two ways to reach Cloud SQL:
+ *  - INHOUSE_CLOUDSQL_INSTANCE set: the Cloud SQL Node.js connector (IAM-authorized TLS via a
+ *    service account), so no IP allow-list is needed. Required on Vercel, whose IPs change.
+ *    User, password and database still come from DATABASE_URL; its host is ignored.
+ *  - otherwise: plain TCP to DATABASE_URL (+ SSL), which needs the caller's IP allow-listed.
+ * INHOUSE_DB_POOL_MAX caps connections per server instance (keep it small on serverless).
+ */
+async function createPgPool(): Promise<Pool> {
   const env = getEnv();
   if (!env.DATABASE_URL) {
     throw new Error("DATABASE_URL is required when INHOUSE_DB_ENGINE=pg");
   }
+  const common = {
+    max: env.INHOUSE_DB_POOL_MAX,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
+  };
+
+  if (env.INHOUSE_CLOUDSQL_INSTANCE) {
+    const [{ Connector, IpAddressTypes }, { GoogleAuth }] = await Promise.all([
+      import("@google-cloud/cloud-sql-connector"),
+      import("google-auth-library"),
+    ]);
+    const credentials = env.INHOUSE_CLOUDSQL_CREDENTIALS_JSON
+      ? JSON.parse(env.INHOUSE_CLOUDSQL_CREDENTIALS_JSON)
+      : undefined; // undefined = Application Default Credentials (gcloud login / GCP runtime)
+    const auth = new GoogleAuth({
+      credentials,
+      scopes: ["https://www.googleapis.com/auth/sqlservice.admin"],
+    });
+    const connector = new Connector({ auth });
+    const driverOptions = await connector.getOptions({
+      instanceConnectionName: env.INHOUSE_CLOUDSQL_INSTANCE,
+      ipType: IpAddressTypes[env.INHOUSE_CLOUDSQL_IP_TYPE],
+    });
+    const url = new URL(env.DATABASE_URL);
+    cloudSqlConnector = connector;
+    return new Pool({
+      ...driverOptions,
+      user: decodeURIComponent(url.username),
+      password: decodeURIComponent(url.password),
+      database: decodeURIComponent(url.pathname.replace(/^\//, "")) || "postgres",
+      ...common,
+    });
+  }
+
   const ssl = resolvePgSslConfig(
     env.DATABASE_URL,
     env.INHOUSE_DB_SSL,
     env.INHOUSE_DB_SSL_REJECT_UNAUTHORIZED
   );
-  pgPool = new Pool({
+  return new Pool({
     connectionString: env.DATABASE_URL,
     ...(ssl !== undefined ? { ssl } : {}),
-    max: 20,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 15_000,
+    ...common,
   });
-  return pgPool;
+}
+
+export function getPgPool(): Promise<Pool> {
+  if (!pgPoolPromise) {
+    pgPoolPromise = createPgPool().catch((err) => {
+      pgPoolPromise = null;
+      throw err;
+    });
+  }
+  return pgPoolPromise;
 }
 
 /**
@@ -95,7 +144,7 @@ export function getPgPool(): Pool {
 export async function runInTransaction<T>(fn: (client: SqlClient) => Promise<T>): Promise<T> {
   const env = getEnv();
   if (env.INHOUSE_DB_ENGINE === "pg") {
-    const client = await getPgPool().connect();
+    const client = await (await getPgPool()).connect();
     const wrapped = wrapPgClient(client);
     try {
       await wrapped.query("BEGIN");
@@ -139,7 +188,7 @@ export async function runInTransaction<T>(fn: (client: SqlClient) => Promise<T>)
 export async function getRawSqlClient(): Promise<SqlClient> {
   const env = getEnv();
   if (env.INHOUSE_DB_ENGINE === "pg") {
-    return wrapPgClient(getPgPool());
+    return wrapPgClient(await getPgPool());
   }
   return wrapPglite(await getPglite());
 }
@@ -153,9 +202,14 @@ export async function resetTestDatabase(): Promise<void> {
 }
 
 export async function closeDbPools(): Promise<void> {
-  if (pgPool) {
-    await pgPool.end().catch(() => {});
-    pgPool = null;
+  if (pgPoolPromise) {
+    const pool = await pgPoolPromise.catch(() => null);
+    pgPoolPromise = null;
+    await pool?.end().catch(() => {});
+  }
+  if (cloudSqlConnector) {
+    cloudSqlConnector.close();
+    cloudSqlConnector = null;
   }
   await resetTestDatabase();
 }

@@ -24,6 +24,17 @@ const vendorCaller: LegacyCallerContext = {
   isAdminManager: false,
   vendorId: "vnd_1",
   companyIds: [],
+  permissions: new Set([
+    "stock.opening:edit",
+    "stock.purchase:create",
+    "stock.purchase:edit",
+    "stock.purchase:delete",
+    "stock.issue:create",
+    "stock.issue:edit",
+    "stock.issue:delete",
+    "stock.ledger:view",
+    "stock.department:manage",
+  ]),
 };
 
 const companyCaller: LegacyCallerContext = {
@@ -146,14 +157,14 @@ describe("Priority 2 — Dispatch Stock Variance, Live SSE Bus, DB SSL & i18n Fo
       },
     ]);
 
-    // RBAC: employee denied; company_user can read report but cannot commit consumptions
+    // RBAC: callers without stock permissions are denied reads and commits
     await expect(
       computeDispatchStockVariance(employeeCaller, { fromDate: "2026-12-16" })
-    ).rejects.toThrow("Vendor or Super Admin permissions are required");
+    ).rejects.toThrow("stock.ledger:view");
 
     await expect(
       computeDispatchStockVariance(companyCaller, { fromDate: "2026-12-16", commitConsumption: true })
-    ).rejects.toThrow("Vendor or Super Admin permissions are required");
+    ).rejects.toThrow("stock.issue:create");
 
     const report = await computeDispatchStockVariance(vendorCaller, {
       fromDate: "2026-12-16",
