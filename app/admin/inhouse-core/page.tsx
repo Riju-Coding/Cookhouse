@@ -61,8 +61,8 @@ export default function InhouseCoreFoundationPage() {
   const [busy, setBusy] = useState(false);
 
   // Forms
-  const [loginEmail, setLoginEmail] = useState("platform-admin@inhousefm.local");
-  const [loginPassword, setLoginPassword] = useState("InhouseDev!2026");
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
   const [locKind, setLocKind] = useState("BUILDING");
   const [locName, setLocName] = useState("");
   const [workType, setWorkType] = useState("INCIDENT");

@@ -43,7 +43,8 @@ const initialUserState: Omit<User, "id" | "createdAt" | "updatedAt"> = {
   name: "",
   email: "",
   phone: "",
-  userType: 'super_admin',
+  // No default: the admin must pick the user type (it used to silently default to Super Admin).
+  userType: '' as User['userType'],
   roleId: "",
   roleKey: "",
   vendorId: "",
@@ -552,7 +553,7 @@ export default function UserManagementPage() {
       name: user.name,
       email: user.email,
       phone: user.phone || "",
-      userType: user.userType || 'super_admin',
+      userType: user.userType,
       roleId: user.roleId,
       roleKey: user.roleKey,
       vendorId: user.vendorId || "none",
@@ -581,8 +582,8 @@ export default function UserManagementPage() {
   }
 
   const handleSave = async () => {
-    if (!formData.name || !formData.email || !formData.roleId) {
-      toast({ title: "Validation Error", description: "Name, Email, and Role are required.", variant: "destructive" })
+    if (!formData.name || !formData.email || !formData.roleId || !formData.userType) {
+      toast({ title: "Validation Error", description: "Name, Email, User Type and Role are required.", variant: "destructive" })
       return
     }
 
@@ -927,7 +928,7 @@ export default function UserManagementPage() {
             </div>
             <div className="space-y-2">
               <Label>User Type *</Label>
-              <Select value={formData.userType || 'super_admin'} onValueChange={(val: any) => setFormData({...formData, userType: val})}>
+              <Select value={formData.userType || undefined} onValueChange={(val: any) => setFormData({...formData, userType: val})}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select user type" />
                 </SelectTrigger>

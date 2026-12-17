@@ -89,7 +89,7 @@ export const rolesService = {
   add: async (data: Omit<Role, 'id' | 'createdAt' | 'updatedAt'>) => {
     const payload = {
       ...data,
-      userType: data.userType || 'super_admin',
+      userType: data.userType,
       isSystem: data.isSystem || false,
       status: data.status || 'active',
     };

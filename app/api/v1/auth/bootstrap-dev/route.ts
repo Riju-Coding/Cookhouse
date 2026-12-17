@@ -8,18 +8,23 @@ import { provisionOrganization, createLocation, ensureSystemRolesSeeded } from "
 import { createUserAccount, grantOrgMembership, loginWithPassword } from "@/src/core/iam/auth.service";
 
 const BootstrapSchema = z.object({
-  adminEmail: z.string().email().default("platform-admin@inhousefm.local"),
-  adminPassword: z.string().min(10).default("InhouseDev!2026"),
+  adminEmail: z.string().email(),
+  // No default password: a default in source code is a shared secret anyone with the repo knows.
+  adminPassword: z.string().min(12),
   adminName: z.string().min(2).default("Platform Architect"),
 });
 
 /**
  * First-time development bootstrap endpoint ONLY.
- * Hard-disabled in production and blocked once organizations exist.
+ * Hard-disabled in production, off unless INHOUSE_ALLOW_DEV_BOOTSTRAP=1 (local env files point at the
+ * real Cloud SQL database), and blocked once the admin account exists.
  */
 export const POST = withApiHandler({ requireAuth: false }, async ({ req, ipAddress }) => {
   if (process.env.NODE_ENV === "production") {
     throw new ForbiddenError("Bootstrap endpoint is permanently disabled in production.");
+  }
+  if (process.env.INHOUSE_ALLOW_DEV_BOOTSTRAP !== "1") {
+    throw new ForbiddenError("Dev bootstrap is disabled. Set INHOUSE_ALLOW_DEV_BOOTSTRAP=1 against a throwaway database only.");
   }
   await ensureCoreDbReady();
 

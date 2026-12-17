@@ -23,7 +23,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 const initialRoleState: Omit<Role, "id" | "createdAt" | "updatedAt"> = {
   name: "",
   key: "",
-  userType: 'super_admin',
+  // No default: the admin must pick who the role is for (it used to silently default to Super Admin).
+  userType: '' as Role['userType'],
   permissions: {},
   status: 'active',
   isSystem: false,
@@ -125,13 +126,17 @@ export default function RoleManagementPage() {
       toast({ title: "Error", description: "Role Name is required", variant: "destructive" })
       return
     }
+    if (!roleFormData.userType) {
+      toast({ title: "Error", description: "Choose which user type this role is for", variant: "destructive" })
+      return
+    }
 
     try {
       setIsSavingRole(true)
       const payload = {
         name: roleFormData.name,
         key: roleFormData.key,
-        userType: roleFormData.userType || 'super_admin' as const,
+        userType: roleFormData.userType,
         permissions: roleFormData.permissions,
         status: roleFormData.status,
         isSystem: roleFormData.isSystem || false,
@@ -263,7 +268,7 @@ export default function RoleManagementPage() {
               <TableRow key={role.id} className={role.status === 'inactive' ? 'bg-gray-50 text-gray-500' : ''}>
                 <TableCell className="font-semibold">{role.name}</TableCell>
                 <TableCell>
-                  <Badge variant="outline" className="text-[10px] uppercase">{role.userType || 'super_admin'}</Badge>
+                  <Badge variant="outline" className="text-[10px] uppercase">{role.userType || 'unassigned'}</Badge>
                 </TableCell>
                 <TableCell>
                   <Badge variant="outline">{Object.keys(role.permissions || {}).length} enabled</Badge>
@@ -331,7 +336,7 @@ export default function RoleManagementPage() {
 
             <div className="space-y-2">
               <Label>User Type *</Label>
-              <Select value={roleFormData.userType || 'super_admin'} onValueChange={(val: any) => setRoleFormData({...roleFormData, userType: val})}>
+              <Select value={roleFormData.userType || undefined} onValueChange={(val: any) => setRoleFormData({...roleFormData, userType: val})}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select user type" />
                 </SelectTrigger>

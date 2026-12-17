@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
-import { ForbiddenError, NotFoundError, UnauthorizedError } from "@/src/core/errors/problem";
+import { ForbiddenError, NotFoundError, UnauthorizedError, ValidationError } from "@/src/core/errors/problem";
 import { resolveTenantContextFromToken } from "@/src/core/iam/auth.service";
 import { verifyFirebaseIdTokenServer } from "@/src/core/iam/firebase-bridge";
 import { ACCESS_COOKIE_NAME, CSRF_COOKIE_NAME } from "@/src/core/http/handler";
@@ -198,6 +198,87 @@ function splitFlagsAndExtra(input: Record<string, unknown>, baseFlags: Record<st
     if (input[k] !== undefined) extra[k] = input[k];
   }
   return { flags, extra };
+}
+
+// ─── PRIVILEGE GUARDS ─────────────────────────────────────────────────────────
+
+const LEGACY_USER_TYPES: readonly LegacyUserType[] = ["super_admin", "vendor_staff", "company_user", "employee"];
+
+/** User types only a super admin may grant (full access / internal staff). */
+const PRIVILEGED_USER_TYPES: ReadonlySet<LegacyUserType> = new Set<LegacyUserType>(["super_admin", "employee"]);
+
+/**
+ * Fields a user may change on their own profile without being an admin manager.
+ * Everything that affects access (type, role, org scope, status, flags, email) is excluded.
+ */
+const SELF_EDITABLE_KEYS: ReadonlySet<string> = new Set([
+  "name",
+  "phone",
+  "complianceDocuments",
+  "registeredDeviceId",
+  "registeredDeviceModel",
+  "registeredDeviceAt",
+  "devices",
+  "fcmToken",
+  "tokenUpdatedAt",
+]);
+
+export function parseLegacyUserType(raw: unknown): LegacyUserType {
+  const value = String(raw ?? "").trim();
+  if ((LEGACY_USER_TYPES as readonly string[]).includes(value)) return value as LegacyUserType;
+  throw new ValidationError(`User type must be one of: ${LEGACY_USER_TYPES.join(", ")}.`);
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.map((v) => String(v)) : [];
+}
+
+/** Same visibility rule as listLegacyUsers, plus vendor staff managing client users of their companies (users page). */
+function isLegacyUserInCallerScope(caller: LegacyCallerContext, row: Record<string, any>): boolean {
+  if (caller.isSuperAdmin) return true;
+  if (row.legacy_fs_id === caller.legacyUserId) return true;
+  const rowCompanies = asStringArray(row.company_ids);
+  const overlapsCaller = rowCompanies.some((c) => caller.companyIds.includes(c));
+  if (caller.userType === "vendor_staff" && caller.vendorId) {
+    return row.vendor_id === caller.vendorId || (row.user_type === "company_user" && overlapsCaller);
+  }
+  if (caller.userType === "company_user" && caller.companyIds.length > 0) {
+    return overlapsCaller;
+  }
+  return false;
+}
+
+/**
+ * Checks the record an admin manager is about to write: no privileged user type,
+ * and the user stays inside the caller's own vendor / companies.
+ */
+export function assertLegacyUserAssignable(
+  caller: LegacyCallerContext,
+  next: { userType: LegacyUserType; vendorId: string; companyIds: string[] }
+): void {
+  if (caller.isSuperAdmin) return;
+  if (PRIVILEGED_USER_TYPES.has(next.userType)) {
+    throw new ForbiddenError("Only a super admin can grant this user type.");
+  }
+  if (next.userType === "vendor_staff") {
+    if (caller.userType !== "vendor_staff" || !caller.vendorId || next.vendorId !== caller.vendorId) {
+      throw new ForbiddenError("You can only manage staff of your own vendor.");
+    }
+    return;
+  }
+  // company_user
+  const outside = next.companyIds.filter((c) => !caller.companyIds.includes(c));
+  if (next.companyIds.length === 0 || outside.length > 0) {
+    throw new ForbiddenError("You can only assign companies you are assigned to.");
+  }
+}
+
+/** Roles are shared across vendors/companies: privileged or system roles are super-admin only. */
+function assertCanManageLegacyRole(caller: LegacyCallerContext, userType: LegacyUserType, isSystem: boolean): void {
+  if (caller.isSuperAdmin) return;
+  if (PRIVILEGED_USER_TYPES.has(userType) || isSystem) {
+    throw new ForbiddenError("Only a super admin can manage this role.");
+  }
 }
 
 function newLegacyId(): string {
@@ -580,7 +661,13 @@ export async function createLegacyUser(
     const name = String(data.name || email?.split("@")[0] || "Staff Member").trim();
     const phone = String(data.phone || "").trim();
     const status = data.status === "inactive" ? "inactive" : "active";
-    const userType = String(data.userType || "company_user");
+    const userType = parseLegacyUserType(data.userType || "company_user");
+    const vendorId = String(data.vendorId || (caller.isSuperAdmin ? "" : userType === "vendor_staff" ? caller.vendorId : ""));
+    assertLegacyUserAssignable(caller, {
+      userType,
+      vendorId,
+      companyIds: asStringArray(data.companyIds),
+    });
 
     let coreUserId: string | null = null;
     if (email) {
@@ -618,7 +705,7 @@ export async function createLegacyUser(
         userType,
         String(data.roleId || ""),
         String(data.roleKey || ""),
-        String(data.vendorId || ""),
+        vendorId,
         JSON.stringify(Array.isArray(data.companyIds) ? data.companyIds : []),
         JSON.stringify(Array.isArray(data.buildingIds) ? data.buildingIds : []),
         JSON.stringify(Array.isArray(data.cafeteriaIds) ? data.cafeteriaIds : []),
@@ -637,8 +724,16 @@ export async function updateLegacyUser(
   id: string,
   data: Record<string, unknown>
 ): Promise<LegacyUserRecord> {
-  if (!caller.isAdminManager && caller.legacyUserId !== id) {
+  const isSelfEdit = caller.legacyUserId === id;
+  if (!caller.isAdminManager && !isSelfEdit) {
     throw new ForbiddenError("Insufficient permissions to update this user.");
+  }
+  if (!caller.isAdminManager) {
+    // Self-service: only personal/device fields. Never type, role, scope, status, flags or email.
+    const blocked = Object.keys(data).filter((k) => data[k] !== undefined && !SELF_EDITABLE_KEYS.has(k));
+    if (blocked.length > 0) {
+      throw new ForbiddenError(`You cannot change these fields on your own profile: ${blocked.join(", ")}.`);
+    }
   }
 
   return withSystemTx(async (tx) => {
@@ -648,6 +743,25 @@ export async function updateLegacyUser(
     );
     const existing = existingRes.rows[0];
     if (!existing) throw new NotFoundError("User not found.");
+
+    if (caller.isAdminManager && !caller.isSuperAdmin) {
+      if (!isLegacyUserInCallerScope(caller, existing)) {
+        throw new NotFoundError("User not found.");
+      }
+      if (PRIVILEGED_USER_TYPES.has(existing.user_type as LegacyUserType) && !isSelfEdit) {
+        throw new ForbiddenError("Only a super admin can change this user.");
+      }
+      const touchesAccess = ["userType", "vendorId", "companyIds"].some((k) => data[k] !== undefined);
+      if (touchesAccess) {
+        assertLegacyUserAssignable(caller, {
+          userType: parseLegacyUserType(data.userType !== undefined ? data.userType : existing.user_type),
+          vendorId: String(data.vendorId !== undefined ? data.vendorId || "" : existing.vendor_id || ""),
+          companyIds: asStringArray(data.companyIds !== undefined ? data.companyIds : existing.company_ids),
+        });
+      }
+    } else if (data.userType !== undefined) {
+      parseLegacyUserType(data.userType);
+    }
 
     const { flags, extra } = splitFlagsAndExtra(data, existing.flags || {}, existing.extra || {});
     const emailRaw = data.email !== undefined ? String(data.email || "").trim().toLowerCase() : existing.email;
@@ -712,6 +826,17 @@ export async function deleteLegacyUser(caller: LegacyCallerContext, id: string):
     throw new ForbiddenError("Insufficient permissions to delete users.");
   }
   await withSystemTx(async (tx) => {
+    if (!caller.isSuperAdmin) {
+      const target = await tx.query<Record<string, any>>(
+        "SELECT legacy_fs_id, user_type, vendor_id, company_ids FROM core_iam.legacy_user_profiles WHERE legacy_fs_id = $1",
+        [id]
+      );
+      const row = target.rows[0];
+      if (!row || !isLegacyUserInCallerScope(caller, row)) throw new NotFoundError("User not found.");
+      if (PRIVILEGED_USER_TYPES.has(row.user_type as LegacyUserType)) {
+        throw new ForbiddenError("Only a super admin can delete this user.");
+      }
+    }
     const res = await tx.query(
       "DELETE FROM core_iam.legacy_user_profiles WHERE legacy_fs_id = $1 RETURNING core_user_id",
       [id]
@@ -760,6 +885,11 @@ export async function createLegacyRole(
   data: Record<string, unknown>
 ): Promise<LegacyRoleRecord> {
   if (!caller.isAdminManager) throw new ForbiddenError("Insufficient permissions to create roles.");
+  if (data.userType === undefined || data.userType === "") {
+    throw new ValidationError("Choose which user type this role is for.");
+  }
+  const roleUserType = parseLegacyUserType(data.userType);
+  assertCanManageLegacyRole(caller, roleUserType, Boolean(data.isSystem));
   return withSystemTx(async (tx) => {
     const id = typeof data.id === "string" && data.id ? data.id : newLegacyId();
     const res = await tx.query<Record<string, any>>(
@@ -771,7 +901,7 @@ export async function createLegacyRole(
         id,
         String(data.name || ""),
         String(data.key || ""),
-        String(data.userType || "super_admin"),
+        roleUserType,
         JSON.stringify(data.permissions && typeof data.permissions === "object" ? data.permissions : {}),
         data.status === "inactive" ? "inactive" : "active",
         Boolean(data.isSystem),
@@ -795,6 +925,9 @@ export async function updateLegacyRole(
     );
     const cur = curRes.rows[0];
     if (!cur) throw new NotFoundError("Role not found.");
+    const nextUserType = parseLegacyUserType(data.userType !== undefined ? data.userType : cur.user_type);
+    assertCanManageLegacyRole(caller, cur.user_type as LegacyUserType, Boolean(cur.is_system));
+    assertCanManageLegacyRole(caller, nextUserType, data.isSystem !== undefined ? Boolean(data.isSystem) : Boolean(cur.is_system));
 
     const res = await tx.query<Record<string, any>>(
       `UPDATE core_iam.legacy_roles SET
@@ -812,7 +945,7 @@ export async function updateLegacyRole(
         id,
         data.name !== undefined ? String(data.name) : cur.name,
         data.key !== undefined ? String(data.key) : cur.key,
-        data.userType !== undefined ? String(data.userType) : cur.user_type,
+        nextUserType,
         JSON.stringify(data.permissions !== undefined ? data.permissions : cur.permissions),
         data.status !== undefined ? (data.status === "inactive" ? "inactive" : "active") : cur.status,
         data.isSystem !== undefined ? Boolean(data.isSystem) : cur.is_system,
@@ -826,11 +959,12 @@ export async function updateLegacyRole(
 export async function deleteLegacyRole(caller: LegacyCallerContext, id: string): Promise<void> {
   if (!caller.isAdminManager) throw new ForbiddenError("Insufficient permissions to delete roles.");
   await withSystemTx(async (tx) => {
-    const cur = await tx.query<{ is_system: boolean }>(
-      "SELECT is_system FROM core_iam.legacy_roles WHERE legacy_fs_id = $1",
+    const cur = await tx.query<{ is_system: boolean; user_type: string }>(
+      "SELECT is_system, user_type FROM core_iam.legacy_roles WHERE legacy_fs_id = $1",
       [id]
     );
     if (!cur.rows[0]) throw new NotFoundError("Role not found.");
+    assertCanManageLegacyRole(caller, cur.rows[0].user_type as LegacyUserType, cur.rows[0].is_system);
     if (cur.rows[0].is_system) throw new ForbiddenError("System roles cannot be deleted.");
     await tx.query("DELETE FROM core_iam.legacy_roles WHERE legacy_fs_id = $1", [id]);
   });
