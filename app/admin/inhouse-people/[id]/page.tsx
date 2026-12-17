@@ -242,7 +242,7 @@ export default function Employee360ProfilePage() {
                       <Lock className="h-4 w-4" /> HRSD Confidentiality Gate Active
                     </CardTitle>
                     <CardDescription className="text-amber-800">
-                      Encrypted Salary Structure, Bank Account, PAN, PF UAN, and ESIC data are hidden from non-HR roles (even Super Admin &amp; Developers). Sign in as an <code>internal_hr_exec</code> (or <code>vendor_hr_manager</code> / <code>client_hr_admin</code> within your org) at <code>/inhouse-login</code> to view or configure compensation.
+                      Encrypted Salary Structure, Bank Account, PAN, PF UAN, and ESIC data are hidden from non-HR roles (even Super Admin &amp; Developers). Sign in as an <code>internal_hr_exec</code> (or <code>vendor_hr_manager</code> / <code>client_hr_admin</code> within your org) at <code>/login</code> to view or configure compensation.
                     </CardDescription>
                   </CardHeader>
                 </Card>

@@ -1,0 +1,158 @@
+import type { SqlClient } from "@/src/core/db/types";
+import { uuidv7 } from "@/src/core/security/crypto";
+
+/**
+ * System Permission Sets: reusable bundles of permissions that roles are built from.
+ * Keys follow `<module>.<feature>:<action>`. Sets only ever ADD access.
+ */
+export const SYSTEM_PERMISSION_SETS: Record<string, { name: string; description: string; permissions: string[] }> = {
+  stock_viewer: {
+    name: "Stock: Viewer",
+    description: "Read-only view of opening stock, purchases, issues and the closing ledger.",
+    permissions: ["stock.opening:view", "stock.purchase:view", "stock.issue:view", "stock.ledger:view"],
+  },
+  stock_store_keeper: {
+    name: "Stock: Store Keeper",
+    description: "Day-to-day store work: record and correct purchases and issues.",
+    permissions: [
+      "stock.opening:view",
+      "stock.purchase:view",
+      "stock.purchase:create",
+      "stock.purchase:edit",
+      "stock.issue:view",
+      "stock.issue:create",
+      "stock.issue:edit",
+      "stock.ledger:view",
+    ],
+  },
+  stock_controller: {
+    name: "Stock: Controller",
+    description: "Full stock control: opening stock, deletions, Excel imports and exports.",
+    permissions: [
+      "stock.opening:view",
+      "stock.opening:edit",
+      "stock.purchase:view",
+      "stock.purchase:create",
+      "stock.purchase:edit",
+      "stock.purchase:delete",
+      "stock.issue:view",
+      "stock.issue:create",
+      "stock.issue:edit",
+      "stock.issue:delete",
+      "stock.ledger:view",
+      "stock.import:run",
+      "stock.report:export",
+    ],
+  },
+};
+
+/** Which permission sets each system role template includes. */
+export const SYSTEM_ROLE_PERMISSION_SETS: Record<string, string[]> = {
+  vendor_owner: ["stock_controller"],
+  vendor_procurement_accounts: ["stock_controller"],
+  vendor_kitchen_manager: ["stock_store_keeper"],
+  vendor_executive_chef: ["stock_viewer"],
+  vendor_site_supervisor: ["stock_viewer"],
+};
+
+/** The platform super admin role holds every permission in the catalog, current and future. */
+export const FULL_ACCESS_ROLE_SLUG = "platform_super_admin";
+
+/**
+ * Idempotently seeds system permission sets, links them to system roles and grants the
+ * full-access role every catalog permission. Runs inside ensureSystemRolesSeeded on boot.
+ */
+export async function seedSystemPermissionSets(tx: SqlClient, roleSlugToId: Map<string, string>): Promise<void> {
+  const known = await tx.query<{ key: string }>("SELECT key FROM core_iam.permissions");
+  const catalog = new Set(known.rows.map((r) => r.key));
+
+  const existing = await tx.query<{ id: string; slug: string }>(
+    "SELECT id, slug FROM core_iam.permission_sets WHERE tenant_id IS NULL"
+  );
+  const setIds = new Map(existing.rows.map((r) => [r.slug, r.id]));
+
+  for (const [slug, spec] of Object.entries(SYSTEM_PERMISSION_SETS)) {
+    let setId = setIds.get(slug);
+    if (!setId) {
+      setId = uuidv7();
+      await tx.query(
+        `INSERT INTO core_iam.permission_sets (id, tenant_id, slug, name, description, is_system)
+         VALUES ($1, NULL, $2, $3, $4, true)`,
+        [setId, slug, spec.name, spec.description]
+      );
+      setIds.set(slug, setId);
+    }
+    for (const key of spec.permissions) {
+      if (!catalog.has(key)) continue;
+      await tx.query(
+        `INSERT INTO core_iam.permission_set_items (set_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [setId, key]
+      );
+    }
+  }
+
+  for (const [roleSlug, setSlugs] of Object.entries(SYSTEM_ROLE_PERMISSION_SETS)) {
+    const roleId = roleSlugToId.get(roleSlug);
+    if (!roleId) continue;
+    for (const setSlug of setSlugs) {
+      const setId = setIds.get(setSlug);
+      if (!setId) continue;
+      await tx.query(
+        `INSERT INTO core_iam.role_permission_sets (role_id, set_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [roleId, setId]
+      );
+    }
+  }
+
+  const fullAccessRoleId = roleSlugToId.get(FULL_ACCESS_ROLE_SLUG);
+  if (fullAccessRoleId) {
+    await tx.query(
+      `INSERT INTO core_iam.role_permissions (role_id, permission_key)
+       SELECT $1, key FROM core_iam.permissions
+       ON CONFLICT DO NOTHING`,
+      [fullAccessRoleId]
+    );
+  }
+}
+
+/**
+ * Effective permissions of one membership: role permissions + role permission sets
+ * + unexpired direct grants (single permissions or whole sets). Expired role assignments are ignored.
+ */
+export async function loadEffectivePermissions(
+  tx: SqlClient,
+  membershipId: string
+): Promise<{ roleSlugs: string[]; permissions: Set<string> }> {
+  const roles = await tx.query<{ slug: string }>(
+    `SELECT DISTINCT r.slug
+     FROM core_iam.membership_roles mr
+     JOIN core_iam.roles r ON r.id = mr.role_id
+     WHERE mr.membership_id = $1 AND (mr.expires_at IS NULL OR mr.expires_at > now())`,
+    [membershipId]
+  );
+  const perms = await tx.query<{ permission_key: string }>(
+    `WITH active_roles AS (
+       SELECT mr.role_id FROM core_iam.membership_roles mr
+       WHERE mr.membership_id = $1 AND (mr.expires_at IS NULL OR mr.expires_at > now())
+     ),
+     active_grants AS (
+       SELECT g.permission_key, g.set_id FROM core_iam.membership_permission_grants g
+       WHERE g.membership_id = $1 AND (g.expires_at IS NULL OR g.expires_at > now())
+     )
+     SELECT rp.permission_key FROM core_iam.role_permissions rp JOIN active_roles ar ON ar.role_id = rp.role_id
+     UNION
+     SELECT psi.permission_key FROM core_iam.role_permission_sets rps
+       JOIN active_roles ar ON ar.role_id = rps.role_id
+       JOIN core_iam.permission_set_items psi ON psi.set_id = rps.set_id
+     UNION
+     SELECT ag.permission_key FROM active_grants ag WHERE ag.permission_key IS NOT NULL
+     UNION
+     SELECT psi.permission_key FROM active_grants ag
+       JOIN core_iam.permission_set_items psi ON psi.set_id = ag.set_id`,
+    [membershipId]
+  );
+  return {
+    roleSlugs: roles.rows.map((r) => r.slug),
+    permissions: new Set(perms.rows.map((p) => p.permission_key)),
+  };
+}

@@ -10,7 +10,7 @@ interface ProtectedRouteProps {
 }
 
 export function ProtectedRoute({ children }: ProtectedRouteProps) {
-  const { user, userProfile, loading } = useAuth()
+  const { userProfile, loading } = useAuth()
 
   if (loading) {
     return (
@@ -20,8 +20,8 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
     )
   }
 
-  // Not authenticated or no profile in users collection
-  if (!user || !userProfile) {
+  // Not authenticated. A Cloud SQL cookie session has a profile but no Firebase user.
+  if (!userProfile) {
     return <LoginForm />
   }
 

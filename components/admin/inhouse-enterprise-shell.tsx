@@ -383,7 +383,7 @@ export function InhouseEnterpriseShell({
             </div>
           ) : (
             <Link
-              href="/inhouse-login"
+              href="/login"
               className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/40"
             >
               <KeyRound className="h-3 w-3" />

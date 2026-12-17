@@ -6,6 +6,7 @@ import { encryptSecret, uuidv7 } from "@/src/core/security/crypto";
 import { ConflictError, NotFoundError } from "@/src/core/errors/problem";
 import { authorize } from "@/src/core/iam/policy";
 import { recordAuditInTx } from "@/src/core/audit/audit.service";
+import { seedSystemPermissionSets } from "@/src/core/iam/permission-catalog";
 
 export const SYSTEM_ROLE_TEMPLATES: Record<
   string,
@@ -453,6 +454,8 @@ export async function ensureSystemRolesSeeded(): Promise<Map<string, string>> {
         );
       }
     }
+
+    await seedSystemPermissionSets(tx, slugToId);
 
     return slugToId;
   });

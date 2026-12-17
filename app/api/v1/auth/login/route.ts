@@ -16,7 +16,7 @@ export const POST = withApiHandler({ requireAuth: false, rateLimitPerMin: 30 }, 
   const body = LoginSchema.parse(await req.json());
   const result = await loginWithPassword({ ...body, ipAddress });
 
-  if (result.status === "MFA_REQUIRED") {
+  if (result.status === "MFA_REQUIRED" || result.status === "PASSWORD_CHANGE_REQUIRED") {
     return NextResponse.json(result, { status: 202 });
   }
 

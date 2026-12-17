@@ -7,6 +7,7 @@ import {
   NotFoundError,
   RateLimitError,
   UnauthorizedError,
+  ValidationError,
 } from "@/src/core/errors/problem";
 import {
   decryptSecret,
@@ -25,6 +26,8 @@ import { recordAuditInTx, recordSecurityAudit } from "@/src/core/audit/audit.ser
 import { ensureSystemRolesSeeded } from "@/src/core/tenancy/organizations.service";
 import { verifyFirebaseIdTokenServer } from "@/src/core/iam/firebase-bridge";
 import { authorize } from "@/src/core/iam/policy";
+import { loadEffectivePermissions } from "@/src/core/iam/permission-catalog";
+import { describePasswordProblems } from "@/src/core/security/password-policy";
 import { logger } from "@/src/core/observability/logger";
 
 export interface SessionTokenClaims {
@@ -272,27 +275,44 @@ async function issueSessionBundle(userId: string, preferredTenantId?: string, ip
   });
 }
 
-export async function loginWithPassword(input: {
+type CredentialCheck =
+  | { kind: "ok"; userId: string; email: string; mustChangePassword: boolean }
+  | { kind: "mfa_required"; userId: string };
+
+async function recordLoginAttempt(idHash: string, ip: string, succeeded: boolean): Promise<void> {
+  await withSystemTx((tx) =>
+    tx.query(
+      "INSERT INTO core_iam.login_attempts (id, identifier_hash, ip_address, succeeded) VALUES ($1, $2, $3, $4)",
+      [uuidv7(), idHash, ip, succeeded]
+    )
+  );
+}
+
+/**
+ * Rate-limited email + password (+ TOTP when enrolled) verification shared by sign-in and
+ * password change. Failures are recorded and surface as one generic error (no account enumeration).
+ */
+async function verifyPasswordCredentials(input: {
   email: string;
   password: string;
   totpCode?: string;
-  preferredTenantId?: string;
-  ipAddress?: string;
-}) {
-  const ip = input.ipAddress ?? "127.0.0.1";
-  const idHash = await checkAndRecordLoginRateLimit(input.email, ip);
+  ip: string;
+}): Promise<CredentialCheck> {
+  const idHash = await checkAndRecordLoginRateLimit(input.email, input.ip);
 
   const user = await withSystemTx(async (tx) => {
     const res = await tx.query<{
       id: string;
+      email: string;
       password_hash: string | null;
       mfa_enabled: boolean;
       mfa_secret_enc: Buffer | null;
       status: string;
+      must_change_password: boolean;
     }>(
-      `SELECT id, password_hash, mfa_enabled, mfa_secret_enc, status
-       FROM core_iam.users WHERE email = $1`,
-      [input.email.toLowerCase()]
+      `SELECT id, email, password_hash, mfa_enabled, mfa_secret_enc, status, must_change_password
+       FROM core_iam.users WHERE lower(email) = lower($1)`,
+      [input.email]
     );
     return res.rows[0] ?? null;
   });
@@ -302,45 +322,110 @@ export async function loginWithPassword(input: {
     : false;
 
   if (!valid || !user) {
-    await withSystemTx((tx) =>
-      tx.query(
-        "INSERT INTO core_iam.login_attempts (id, identifier_hash, ip_address, succeeded) VALUES ($1, $2, $3, false)",
-        [uuidv7(), idHash, ip]
-      )
-    );
+    await recordLoginAttempt(idHash, input.ip, false);
     throw new UnauthorizedError("Invalid credentials.", "INVALID_CREDENTIALS");
   }
 
   if (user.mfa_enabled) {
     if (!input.totpCode || !user.mfa_secret_enc) {
-      return {
-        status: "MFA_REQUIRED" as const,
-        mfaChallengeToken: signTokenPayload<SessionTokenClaims>(
-          { sub: user.id, tid: user.id, fam: uuidv7(), typ: "mfa_pending" },
-          300
-        ),
-      };
+      return { kind: "mfa_required", userId: user.id };
     }
     const secret = decryptSecret(user.mfa_secret_enc);
     if (!verifyTotpCode(secret, input.totpCode)) {
-      await withSystemTx((tx) =>
-        tx.query(
-          "INSERT INTO core_iam.login_attempts (id, identifier_hash, ip_address, succeeded) VALUES ($1, $2, $3, false)",
-          [uuidv7(), idHash, ip]
-        )
-      );
+      await recordLoginAttempt(idHash, input.ip, false);
       throw new UnauthorizedError("Invalid MFA verification code.", "INVALID_MFA_CODE");
     }
   }
 
-  await withSystemTx((tx) =>
-    tx.query(
-      "INSERT INTO core_iam.login_attempts (id, identifier_hash, ip_address, succeeded) VALUES ($1, $2, $3, true)",
-      [uuidv7(), idHash, ip]
-    )
-  );
+  await recordLoginAttempt(idHash, input.ip, true);
+  return { kind: "ok", userId: user.id, email: user.email, mustChangePassword: Boolean(user.must_change_password) };
+}
 
-  return issueSessionBundle(user.id, input.preferredTenantId, ip);
+function mfaChallenge(userId: string) {
+  return {
+    status: "MFA_REQUIRED" as const,
+    mfaChallengeToken: signTokenPayload<SessionTokenClaims>(
+      { sub: userId, tid: userId, fam: uuidv7(), typ: "mfa_pending" },
+      300
+    ),
+  };
+}
+
+export async function loginWithPassword(input: {
+  email: string;
+  password: string;
+  totpCode?: string;
+  preferredTenantId?: string;
+  ipAddress?: string;
+}) {
+  const ip = input.ipAddress ?? "127.0.0.1";
+  const check = await verifyPasswordCredentials({ ...input, ip });
+  if (check.kind === "mfa_required") return mfaChallenge(check.userId);
+
+  // A temporary / admin-set password never opens a session: it must be replaced first.
+  if (check.mustChangePassword) {
+    return { status: "PASSWORD_CHANGE_REQUIRED" as const };
+  }
+
+  return issueSessionBundle(check.userId, input.preferredTenantId, ip);
+}
+
+/**
+ * Self-service password change, also used to replace a temporary password on first sign-in.
+ * Re-verifies the current password (+ MFA), enforces the password policy, revokes every
+ * existing session of the user and opens a fresh one.
+ */
+export async function changePasswordWithCurrent(input: {
+  email: string;
+  currentPassword: string;
+  newPassword: string;
+  totpCode?: string;
+  preferredTenantId?: string;
+  ipAddress?: string;
+}) {
+  const ip = input.ipAddress ?? "127.0.0.1";
+  const check = await verifyPasswordCredentials({
+    email: input.email,
+    password: input.currentPassword,
+    totpCode: input.totpCode,
+    ip,
+  });
+  if (check.kind === "mfa_required") return mfaChallenge(check.userId);
+
+  if (input.newPassword === input.currentPassword) {
+    throw new ValidationError("The new password must be different from the current one.");
+  }
+  const problems = describePasswordProblems(input.newPassword, { email: check.email });
+  if (problems.length > 0) {
+    throw new ValidationError(problems.join(" "));
+  }
+
+  const newHash = await hashPassword(input.newPassword);
+  await withSystemTx(async (tx) => {
+    await tx.query(
+      `UPDATE core_iam.users
+       SET password_hash = $2, must_change_password = false, password_changed_at = now()
+       WHERE id = $1`,
+      [check.userId, newHash]
+    );
+    const revoked = await tx.query(
+      `UPDATE core_iam.refresh_token_families
+       SET revoked_at = now(), revoked_reason = 'password_changed'
+       WHERE user_id = $1 AND revoked_at IS NULL`,
+      [check.userId]
+    );
+    await recordAuditInTx(tx, {
+      tenantId: null,
+      actorUserId: check.userId,
+      action: "auth.password_changed",
+      resourceType: "user",
+      resourceId: check.userId,
+      ipAddress: ip,
+      diff: { sessionsRevoked: revoked.rowCount, wasTemporary: check.mustChangePassword },
+    });
+  });
+
+  return issueSessionBundle(check.userId, input.preferredTenantId, ip);
 }
 
 /**
@@ -538,17 +623,7 @@ export async function resolveTenantContextFromToken(
       throw new ForbiddenError("Organization membership is inactive or suspended.");
     }
 
-    const permsRes = await tx.query<{ slug: string; permission_key: string }>(
-      `SELECT r.slug, rp.permission_key
-       FROM core_iam.membership_roles mr
-       JOIN core_iam.roles r ON r.id = mr.role_id
-       JOIN core_iam.role_permissions rp ON rp.role_id = r.id
-       WHERE mr.membership_id = $1`,
-      [row.membership_id]
-    );
-
-    const roleSlugs = [...new Set(permsRes.rows.map((p) => p.slug))];
-    const permissions = new Set(permsRes.rows.map((p) => p.permission_key));
+    const { roleSlugs, permissions } = await loadEffectivePermissions(tx, row.membership_id);
 
     return {
       tenantId: activeTenantId,

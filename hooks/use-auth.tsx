@@ -54,9 +54,13 @@ export interface UserProfile {
   status: "active" | "inactive"
 }
 
+export type SignInNextStep = "MFA_REQUIRED" | "PASSWORD_CHANGE_REQUIRED"
+
 export interface SignInResult {
   success: boolean
   error?: string
+  /** Set when the server needs one more step before it opens a session. */
+  next?: SignInNextStep
   userType?: UserType
 }
 
@@ -66,7 +70,8 @@ interface AuthContextType {
   userType: UserType | null
   allowedRoutes: Set<string>
   loading: boolean
-  signIn: (email: string, password: string) => Promise<SignInResult>
+  signIn: (email: string, password: string, totpCode?: string) => Promise<SignInResult>
+  changePassword: (email: string, currentPassword: string, newPassword: string, totpCode?: string) => Promise<SignInResult>
   signOut: () => Promise<void>
   hasRouteAccess: (path: string) => boolean
   hasPermission: (permissionKey: string) => boolean
@@ -329,6 +334,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  // ─── Cloud SQL session (primary) ──────────────────────────────────────────────
+  const loadSqlSession = useCallback(async (): Promise<boolean> => {
+    try {
+      const sqlSession = await legacyIamFetch<{
+        profile: UserProfile
+        allowedRoutes: string[]
+      }>("/api/v1/iam/legacy/session")
+      setUserProfile(sqlSession.profile)
+      setAllowedRoutes(new Set(sqlSession.allowedRoutes))
+      setAccessLoading(false)
+      setAuthLoading(false)
+      startSessionForProfile(sqlSession.profile)
+      return true
+    } catch {
+      return false
+    }
+  }, [startSessionForProfile])
+
   // ─── Firebase Auth state listener (+ Cloud SQL primary profile/access) ───────
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
@@ -374,21 +397,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           accessUnsubRef.current = null
         }
 
-        // Support native INhouseFM Cloud SQL cookie sessions (e.g. /inhouse-login) without Firebase
-        try {
-          const sqlSession = await legacyIamFetch<{
-            profile: UserProfile
-            allowedRoutes: string[]
-          }>("/api/v1/iam/legacy/session")
-          setUserProfile(sqlSession.profile)
-          setAllowedRoutes(new Set(sqlSession.allowedRoutes))
-          setAccessLoading(false)
-          startSessionForProfile(sqlSession.profile)
-          setAuthLoading(false)
-          return
-        } catch {
-          // Signed out everywhere
-        }
+        // Native INhouseFM Cloud SQL cookie session (primary sign-in) without Firebase
+        if (await loadSqlSession()) return
 
         if (loginSessionIdRef.current) {
           loginSessionService.endSession(loginSessionIdRef.current).catch(console.error)
@@ -410,7 +420,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         accessUnsubRef.current()
       }
     }
-  }, [resolveUserProfile, setupAccessListener, startSessionForProfile])
+  }, [resolveUserProfile, setupAccessListener, startSessionForProfile, loadSqlSession])
 
   // ─── Route access check ───────────────────────────────────────────────────────
   
@@ -455,68 +465,127 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [loading, userProfile, isSuperAdmin, allowedRoutes]
   )
 
+  /** Turns a /login or /change-password response into a SignInResult and loads the session. */
+  const completeSqlAuth = useCallback(
+    async (res: Response, accountUserType?: UserType): Promise<SignInResult> => {
+      const data = await res.json().catch(() => ({} as Record<string, any>))
+      if (res.status === 202 && (data.status === "MFA_REQUIRED" || data.status === "PASSWORD_CHANGE_REQUIRED")) {
+        return { success: false, next: data.status as SignInNextStep }
+      }
+      if (res.status === 429) {
+        return { success: false, error: "Too many attempts. Wait 15 minutes and try again." }
+      }
+      if (!res.ok) {
+        return { success: false, error: data.detail || data.title || "Sign in failed." }
+      }
+      // One identity at a time: drop any Firebase session so API calls use the SQL cookie.
+      if (auth.currentUser) await firebaseSignOut(auth).catch(() => {})
+      const loaded = await loadSqlSession()
+      if (!loaded) return { success: false, error: "Signed in, but your access profile could not be loaded." }
+      return { success: true, userType: accountUserType }
+    },
+    [loadSqlSession]
+  )
+
+  // ─── Keep SQL sessions alive (access token lives 15 min; refresh token 14 days) ─
+  useEffect(() => {
+    if (!userProfile || user) return
+    const KEY = "inhousefm_last_refresh"
+    const EVERY_MS = 10 * 60 * 1000
+    const refresh = async () => {
+      const last = Number(localStorage.getItem(KEY) || "0")
+      if (Date.now() - last < EVERY_MS) return
+      const run = async () => {
+        // Re-check inside the lock: another tab may have just rotated the token.
+        if (Date.now() - Number(localStorage.getItem(KEY) || "0") < EVERY_MS) return
+        const res = await fetch("/api/v1/auth/refresh", { method: "POST", credentials: "include" }).catch(() => null)
+        if (res?.ok) localStorage.setItem(KEY, String(Date.now()))
+      }
+      if (typeof navigator !== "undefined" && navigator.locks) {
+        await navigator.locks.request("inhousefm-session-refresh", run)
+      } else {
+        await run()
+      }
+    }
+    localStorage.setItem(KEY, localStorage.getItem(KEY) || String(Date.now()))
+    const timer = window.setInterval(refresh, 60 * 1000)
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh()
+    }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
+  }, [userProfile, user])
+
   // ─── Sign In ──────────────────────────────────────────────────────────────────
-  const signIn = async (email: string, password: string): Promise<SignInResult> => {
+  // Cloud SQL password first. Firebase is only a transition fallback for accounts
+  // that have no SQL password yet.
+  const signIn = async (email: string, password: string, totpCode?: string): Promise<SignInResult> => {
+    const normalizedEmail = email.trim()
     try {
+      const sqlRes = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ email: normalizedEmail, password, totpCode: totpCode?.trim() || undefined }),
+      })
+      if (sqlRes.status !== 401) {
+        return await completeSqlAuth(sqlRes)
+      }
+      if (totpCode) {
+        return { success: false, error: "Incorrect password or verification code." }
+      }
+
+      // Transition fallback: legacy Firebase account
       let accountUserType: UserType | undefined
       let accountStatus: string | undefined
-
       try {
-        const acct = await checkLegacyAccount(email)
+        const acct = await checkLegacyAccount(normalizedEmail)
         if (!acct.exists) {
-          return { success: false, error: "User not authorized for admin access" }
+          return { success: false, error: "Incorrect email or password." }
         }
         accountUserType = acct.userType
         accountStatus = acct.status
       } catch {
-        const usersQuery = query(collection(db, "users"), where("email", "==", email))
-        const querySnapshot = await getDocs(usersQuery)
-        if (querySnapshot.empty) {
-          return { success: false, error: "User not authorized for admin access" }
-        }
-        const userData = querySnapshot.docs[0].data()
-        accountUserType = userData.userType
-        accountStatus = userData.status
+        return { success: false, error: "Incorrect email or password." }
       }
-
       if (accountStatus === "inactive") {
         return { success: false, error: "Account is disabled. Contact your administrator." }
       }
 
-      try {
-        const cred = await signInWithEmailAndPassword(auth, email, password)
-        const idToken = await cred.user.getIdToken()
-        await syncFirebaseSessionToSql(idToken)
-        return {
-          success: true,
-          userType: accountUserType || "company_user",
-        }
-      } catch (fbErr: any) {
-        const pgLogin = await fetch("/api/v1/auth/login", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          credentials: "include",
-          body: JSON.stringify({ email: email.trim(), password }),
-        })
-        if (pgLogin.ok) {
-          return {
-            success: true,
-            userType: accountUserType || "company_user",
-          }
-        }
-        throw fbErr
-      }
+      const cred = await signInWithEmailAndPassword(auth, normalizedEmail, password)
+      const idToken = await cred.user.getIdToken()
+      await syncFirebaseSessionToSql(idToken)
+      return { success: true, userType: accountUserType || "company_user" }
     } catch (error: any) {
       console.error("Sign in error:", error)
-
-      if (error.code === "auth/user-not-found") {
-        return { success: false, error: "No account found with this email. Please register first." }
+      if (error?.code === "auth/user-not-found" || error?.code === "auth/wrong-password" || error?.code === "auth/invalid-credential") {
+        return { success: false, error: "Incorrect email or password." }
       }
-      if (error.code === "auth/wrong-password" || error.code === "auth/invalid-credential") {
-        return { success: false, error: "Incorrect password." }
-      }
-
       return { success: false, error: "Login failed. Please try again." }
+    }
+  }
+
+  // ─── Change password (also replaces a temporary password on first sign-in) ────
+  const changePassword = async (
+    email: string,
+    currentPassword: string,
+    newPassword: string,
+    totpCode?: string
+  ): Promise<SignInResult> => {
+    try {
+      const res = await fetch("/api/v1/auth/change-password", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ email: email.trim(), currentPassword, newPassword, totpCode: totpCode?.trim() || undefined }),
+      })
+      if (res.status === 401) return { success: false, error: "Current password is incorrect." }
+      return await completeSqlAuth(res)
+    } catch {
+      return { success: false, error: "Could not change the password. Please try again." }
     }
   }
 
@@ -550,6 +619,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         allowedRoutes,
         loading,
         signIn,
+        changePassword,
         signOut,
         hasRouteAccess,
         hasPermission,
