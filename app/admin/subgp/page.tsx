@@ -229,6 +229,7 @@ export default function SubGPPage() {
 
       <CrudTable
         title="SubGPs"
+        variant="embedded"
         description="Manage sub-group categories"
         data={subgps}
         columns={columns}

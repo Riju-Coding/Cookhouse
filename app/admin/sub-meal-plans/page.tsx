@@ -205,19 +205,18 @@ export default function SubMealPlansPage() {
     },
   ]
 
-  if (loading) return <div className="p-6">Loading...</div>
-
   return (
-    <div className="p-6">
-      <CrudTable
-        title="Sub Meal Plans"
-        data={subMealPlans}
-        columns={columns}
-        formFields={formFields}
-        onAdd={handleAdd}
-        onEdit={handleUpdate} 
-        onDelete={handleDelete}
-      />
-    </div>
+    <CrudTable
+      title="Sub Meal Plans"
+      data={subMealPlans}
+      columns={columns}
+      formFields={formFields}
+      onAdd={handleAdd}
+      onEdit={handleUpdate}
+      onDelete={handleDelete}
+      initialLoading={loading && subMealPlans.length === 0}
+      onRefresh={fetchData}
+      cacheCollection="subMealPlans"
+    />
   )
 }

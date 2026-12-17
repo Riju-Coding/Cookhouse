@@ -8,8 +8,10 @@ export default function TemplatesPage() {
   const [templates, setTemplates] = useState<Template[]>([])
   const [loading, setLoading] = useState(false)
 
+  const [initialLoading, setInitialLoading] = useState(true)
+
   useEffect(() => {
-    loadTemplates()
+    loadTemplates().finally(() => setInitialLoading(false))
   }, [])
 
   const loadTemplates = async () => {
@@ -72,6 +74,9 @@ export default function TemplatesPage() {
       onEdit={handleEdit}
       onDelete={handleDelete}
       loading={loading}
+      initialLoading={initialLoading}
+      onRefresh={loadTemplates}
+      cacheCollection="templates"
     />
   )
 }

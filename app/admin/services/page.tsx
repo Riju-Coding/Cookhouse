@@ -309,6 +309,7 @@ export default function ServicesPage() {
       
       <CrudTable
         title="Manage Services"
+        variant="embedded"
         data={services}
         columns={columns}
         formFields={formFields}

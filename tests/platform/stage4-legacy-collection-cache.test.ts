@@ -22,6 +22,15 @@ import {
 import { createPhase4Doc, listPhase4DocsWithCacheMeta } from "@/src/modules/workforce/legacy-phase4.service";
 import { createPhase5Doc, listPhase5DocsWithCacheMeta } from "@/src/modules/ops/legacy-phase5.service";
 import {
+  createLegacyCatalogItem,
+  createLegacyIngredient,
+  deleteLegacyCatalogItem,
+  listLegacyCatalogWithCacheMeta,
+  listLegacyIngredientsWithCacheMeta,
+  listLegacyRecipesWithCacheMeta,
+  updateLegacyIngredient,
+} from "@/src/modules/vendor-erp/legacy-erp-stock.service";
+import {
   getLegacyCacheMeta,
   legacyListCollectionFromPath,
   recordLegacyCacheMeta,
@@ -130,6 +139,11 @@ describe("Stage 4A-2 — legacy collection cache (pure rules)", () => {
     expect(legacyListCollectionFromPath("/api/v1/phase5/legacy?collection=tickets&limit=20")).toBe("tickets");
     expect(legacyListCollectionFromPath("/api/v1/phase3/legacy/companies/abc")).toBeNull();
     expect(legacyListCollectionFromPath("/api/v1/stock/ledger")).toBeNull();
+    expect(legacyListCollectionFromPath("/api/v1/erp/legacy/catalog/suppliers")).toBe("suppliers");
+    expect(legacyListCollectionFromPath("/api/v1/erp/legacy/ingredients")).toBe("ingredients");
+    expect(legacyListCollectionFromPath("/api/v1/erp/legacy/recipes?source=all")).toBe("recipes");
+    expect(legacyListCollectionFromPath("/api/v1/erp/legacy/catalog/suppliers/abc123")).toBeNull();
+    expect(legacyListCollectionFromPath("/api/v1/erp/legacy/ingredients/abc123")).toBeNull();
 
     recordLegacyCacheMeta("/api/v1/phase3/legacy?collection=companies", new Headers(headers));
     expect(getLegacyCacheMeta("companies")).toEqual({ source: "memory", latencyMs: 4 });
@@ -248,5 +262,38 @@ describe("Stage 4A-2 — legacy collection cache (real services on PGlite)", () 
       text: "On it",
     });
     expect((await listPhase5DocsWithCacheMeta(vendorCaller, "tickets")).cacheSource).toBe("miss");
+  });
+
+  it("13. phase 2 catalog: suppliers cache hit, create/delete invalidate only that catalog type", async () => {
+    await listLegacyCatalogWithCacheMeta("suppliers");
+    await listLegacyCatalogWithCacheMeta("brands");
+    expect((await listLegacyCatalogWithCacheMeta("suppliers")).cacheSource).toBe("memory");
+
+    const sup = await createLegacyCatalogItem(vendorCaller, "suppliers", { name: "Fresh Farms", phone: "9800000000" });
+    const afterCreate = await listLegacyCatalogWithCacheMeta("suppliers");
+    expect(afterCreate.cacheSource).toBe("miss");
+    expect(afterCreate.items.some((x) => x.id === sup.id)).toBe(true);
+    expect((await listLegacyCatalogWithCacheMeta("brands")).cacheSource).toBe("memory");
+
+    await listLegacyCatalogWithCacheMeta("suppliers");
+    await deleteLegacyCatalogItem(vendorCaller, "suppliers", sup.id);
+    const afterDelete = await listLegacyCatalogWithCacheMeta("suppliers");
+    expect(afterDelete.cacheSource).toBe("miss");
+    expect(afterDelete.items.some((x) => x.id === sup.id)).toBe(false);
+  });
+
+  it("14. phase 2 ingredients: update is visible immediately; recipes are cached per source", async () => {
+    const ing = await createLegacyIngredient(vendorCaller, { name: "Basmati Rice", u1: "kg", u1Price: 90 });
+    await listLegacyIngredientsWithCacheMeta();
+    expect((await listLegacyIngredientsWithCacheMeta()).cacheSource).toBe("memory");
+
+    await updateLegacyIngredient(vendorCaller, ing.id, { name: "Basmati Rice Premium" });
+    const after = await listLegacyIngredientsWithCacheMeta();
+    expect(after.cacheSource).toBe("miss");
+    expect(after.items.find((x) => x.id === ing.id)?.name).toBe("Basmati Rice Premium");
+
+    await listLegacyRecipesWithCacheMeta("recipeMaster");
+    expect((await listLegacyRecipesWithCacheMeta("recipeMaster")).cacheSource).toBe("memory");
+    expect((await listLegacyRecipesWithCacheMeta("all")).cacheSource).toBe("miss");
   });
 });

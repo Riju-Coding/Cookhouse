@@ -1,16 +1,17 @@
 import { NextResponse } from "next/server";
 import { withLegacyIamHandler } from "@/src/core/iam/legacy-http";
+import { legacyCacheHeaders } from "@/src/core/cache/legacy-collection-cache";
 import { UnauthorizedError, ValidationError } from "@/src/core/errors/problem";
 import {
   createLegacyIngredient,
-  listLegacyIngredients,
+  listLegacyIngredientsWithCacheMeta,
   updateLegacyIngredient,
 } from "@/src/modules/vendor-erp/legacy-erp-stock.service";
 
 export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ caller }) => {
   if (!caller) throw new UnauthorizedError("Authentication required");
-  const items = await listLegacyIngredients();
-  return NextResponse.json({ items });
+  const result = await listLegacyIngredientsWithCacheMeta();
+  return NextResponse.json({ items: result.items }, { headers: legacyCacheHeaders(result) });
 });
 
 export const POST = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {

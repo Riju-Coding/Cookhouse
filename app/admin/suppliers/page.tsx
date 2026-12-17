@@ -8,8 +8,10 @@ export default function SuppliersPage() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [loading, setLoading] = useState(false)
 
+  const [initialLoading, setInitialLoading] = useState(true)
+
   useEffect(() => {
-    loadSuppliers()
+    loadSuppliers().finally(() => setInitialLoading(false))
   }, [])
 
   const loadSuppliers = async () => {
@@ -77,6 +79,9 @@ export default function SuppliersPage() {
       onEdit={handleEdit}
       onDelete={handleDelete}
       loading={loading}
+      initialLoading={initialLoading}
+      onRefresh={loadSuppliers}
+      cacheCollection="suppliers"
     />
   )
 }

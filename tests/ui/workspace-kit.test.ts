@@ -16,6 +16,7 @@ import {
   runGuardedAction,
   statusTone,
 } from "@/components/admin/workspace";
+import { CrudTable } from "@/components/admin/crud-table";
 
 describe("Stage 4A-1 — workspace kit helpers", () => {
   it("1. describes every cache source with the same wording as the Stock workspace", () => {
@@ -190,5 +191,59 @@ describe("Stage 4A-1 — workspace kit rendering", () => {
     const skeleton = renderToStaticMarkup(h(WorkspaceSkeleton, { kpis: 5 }));
     expect(skeleton).toContain('aria-busy="true"');
     expect(skeleton).toContain("lg:grid-cols-5");
+  });
+});
+
+describe("Stage 4A-3 — CrudTable on the workspace kit", () => {
+  const base = {
+    title: "Suppliers",
+    columns: [
+      { key: "name", label: "Name" },
+      { key: "phone", label: "Phone" },
+    ],
+    formFields: [{ name: "name", label: "Name", type: "text" as const, required: true }],
+    onAdd: async () => {},
+    onEdit: async () => {},
+    onDelete: async () => {},
+  };
+
+  it("13. first load shows shimmer rows, not 'No data'", () => {
+    const html = renderToStaticMarkup(h(CrudTable, { ...base, data: [], initialLoading: true }));
+    expect(html).toContain('aria-label="Loading rows"');
+    expect(html).not.toContain("No suppliers yet");
+    expect(html).not.toContain(" records");
+  });
+
+  it("14. rows render with count, refresh button and row actions", () => {
+    const html = renderToStaticMarkup(
+      h(CrudTable, {
+        ...base,
+        data: [
+          { id: "s1", name: "Fresh Farms", phone: "98000" },
+          { id: "s2", name: "Agro Mart", phone: "97000" },
+        ],
+        onRefresh: async () => {},
+        description: "Manage supplier information",
+      })
+    );
+    expect(html).toContain("Fresh Farms");
+    expect(html).toContain("2 records");
+    expect(html).toContain("2 total");
+    expect(html).toContain("Refresh");
+    expect(html).toContain("Manage supplier information");
+    expect(html).toContain('aria-label="Edit Fresh Farms"');
+    expect(html).toContain('aria-label="Delete Agro Mart"');
+  });
+
+  it("15. empty collection offers Add New; embedded variant has no page header", () => {
+    const empty = renderToStaticMarkup(h(CrudTable, { ...base, data: [] }));
+    expect(empty).toContain("No suppliers yet");
+    expect(empty).toContain("Add the first supplier");
+
+    const embedded = renderToStaticMarkup(h(CrudTable, { ...base, title: "Entity Users", data: [{ id: "u1", name: "Asha" }], variant: "embedded" }));
+    expect(embedded).toContain("Entity Users");
+    expect(embedded).toContain("Asha");
+    expect(embedded).not.toContain("<header");
+    expect(embedded).not.toContain('aria-label="Breadcrumb"');
   });
 });

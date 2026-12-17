@@ -1,8 +1,17 @@
-import { withSystemTx } from "@/src/core/db/tenant-tx";
+import {
+  createTrackedSystemTx,
+  legacyListScopeKey,
+  noteLegacyWrite,
+  readLegacyListCached,
+  type LegacyListResult,
+} from "@/src/core/cache/legacy-collection-cache";
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import { uuidv7 } from "@/src/core/security/crypto";
 import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
+
+// Same as withSystemTx, but clears the read cache for catalog/ingredient/recipe lists the transaction wrote to, after it commits.
+const withSystemTx = createTrackedSystemTx("phase2");
 
 export const LEGACY_CATALOG_TYPES = new Set([
   "templates",
@@ -79,9 +88,14 @@ function mapDateStr(val: unknown): string {
 // ─── 1. Legacy Catalog Entities (12 lookup collections) ──────────────────────
 
 export async function listLegacyCatalog(entityType: string): Promise<Array<Record<string, any>>> {
+  return (await listLegacyCatalogWithCacheMeta(entityType)).items;
+}
+
+/** Same rows as listLegacyCatalog, read through the Redis/memory cache, plus where they came from. */
+export async function listLegacyCatalogWithCacheMeta(entityType: string): Promise<LegacyListResult<Record<string, any>>> {
   const validType = assertCatalogType(entityType);
   await ensureCoreDbReady();
-  return withSystemTx(async (client) => {
+  return readLegacyListCached("phase2", validType, legacyListScopeKey({}), () => withSystemTx(async (client) => {
     const res = await client.query(
       `SELECT legacy_fs_id, name, status, sort_order, payload, created_at, updated_at
        FROM erp_catalog.legacy_catalog_entities
@@ -97,7 +111,7 @@ export async function listLegacyCatalog(entityType: string): Promise<Array<Recor
       createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
       updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : r.updated_at,
     }));
-  });
+  }));
 }
 
 export async function createLegacyCatalogItem(
@@ -115,6 +129,7 @@ export async function createLegacyCatalogItem(
   delete cleanPayload.updatedAt;
 
   return withSystemTx(async (client) => {
+    noteLegacyWrite(client, validType);
     const res = await client.query(
       `INSERT INTO erp_catalog.legacy_catalog_entities (
          entity_type, legacy_fs_id, name, status, sort_order, payload
@@ -160,6 +175,7 @@ export async function updateLegacyCatalogItem(
   delete cleanPatch.updatedAt;
 
   await withSystemTx(async (client) => {
+    noteLegacyWrite(client, validType);
     const res = await client.query(
       `UPDATE erp_catalog.legacy_catalog_entities
        SET name = COALESCE($3, name),
@@ -190,6 +206,7 @@ export async function deleteLegacyCatalogItem(
   const validType = assertCatalogType(entityType);
   await ensureCoreDbReady();
   await withSystemTx(async (client) => {
+    noteLegacyWrite(client, validType);
     await client.query(
       `DELETE FROM erp_catalog.legacy_catalog_entities WHERE entity_type = $1 AND legacy_fs_id = $2`,
       [validType, id]
@@ -215,15 +232,20 @@ function mapIngredientRow(r: any): Record<string, any> {
 }
 
 export async function listLegacyIngredients(): Promise<Array<Record<string, any>>> {
+  return (await listLegacyIngredientsWithCacheMeta()).items;
+}
+
+/** Same rows as listLegacyIngredients, read through the Redis/memory cache, plus where they came from. */
+export async function listLegacyIngredientsWithCacheMeta(): Promise<LegacyListResult<Record<string, any>>> {
   await ensureCoreDbReady();
-  return withSystemTx(async (client) => {
+  return readLegacyListCached("phase2", "ingredients", legacyListScopeKey({}), () => withSystemTx(async (client) => {
     const res = await client.query(
       `SELECT legacy_fs_id, name, template_id, brand_id, u1, u1_price, maintain_stock, payload, created_at, updated_at
        FROM erp_catalog.legacy_ingredients
        ORDER BY created_at DESC`
     );
     return res.rows.map(mapIngredientRow);
-  });
+  }));
 }
 
 export async function createLegacyIngredient(
@@ -239,6 +261,7 @@ export async function createLegacyIngredient(
   delete cleanPayload.updatedAt;
 
   return withSystemTx(async (client) => {
+    noteLegacyWrite(client, "ingredients");
     const res = await client.query(
       `INSERT INTO erp_catalog.legacy_ingredients (
          legacy_fs_id, name, template_id, brand_id, u1, u1_price, maintain_stock, payload
@@ -281,6 +304,7 @@ export async function updateLegacyIngredient(
   delete cleanPatch.updatedAt;
 
   await withSystemTx(async (client) => {
+    noteLegacyWrite(client, "ingredients");
     const res = await client.query(
       `UPDATE erp_catalog.legacy_ingredients
        SET name = COALESCE($2, name),
@@ -311,6 +335,7 @@ export async function deleteLegacyIngredient(caller: LegacyCallerContext, id: st
   assertErpWriteAccess(caller);
   await ensureCoreDbReady();
   await withSystemTx(async (client) => {
+    noteLegacyWrite(client, "ingredients");
     await client.query(`DELETE FROM erp_catalog.legacy_ingredients WHERE legacy_fs_id = $1`, [id]);
   });
 }
@@ -393,8 +418,15 @@ function mapRecipeRow(r: any): Record<string, any> {
 export async function listLegacyRecipes(
   sourceCollection: "recipeMaster" | "recipes" | "all" = "recipeMaster"
 ): Promise<Array<Record<string, any>>> {
+  return (await listLegacyRecipesWithCacheMeta(sourceCollection)).items;
+}
+
+/** Same rows as listLegacyRecipes, read through the Redis/memory cache, plus where they came from. */
+export async function listLegacyRecipesWithCacheMeta(
+  sourceCollection: "recipeMaster" | "recipes" | "all" = "recipeMaster"
+): Promise<LegacyListResult<Record<string, any>>> {
   await ensureCoreDbReady();
-  return withSystemTx(async (client) => {
+  return readLegacyListCached("phase2", "recipes", legacyListScopeKey({ source: sourceCollection }), () => withSystemTx(async (client) => {
     const res =
       sourceCollection === "all"
         ? await client.query(`SELECT * FROM erp_catalog.legacy_recipes ORDER BY lower(name) ASC`)
@@ -403,7 +435,7 @@ export async function listLegacyRecipes(
             [sourceCollection]
           );
     return res.rows.map(mapRecipeRow);
-  });
+  }));
 }
 
 export async function updateLegacyRecipe(
@@ -421,6 +453,7 @@ export async function updateLegacyRecipe(
   delete cleanPatch.updatedAt;
 
   await withSystemTx(async (client) => {
+    noteLegacyWrite(client, "recipes");
     const res = await client.query(
       `UPDATE erp_catalog.legacy_recipes
        SET name = COALESCE($3, name),
@@ -453,6 +486,7 @@ export async function updateLegacyRecipesBatch(
   if (!updates.length) return 0;
 
   return withSystemTx(async (client) => {
+    noteLegacyWrite(client, "recipes");
     let count = 0;
     for (const u of updates) {
       const src = u.sourceCollection || "recipeMaster";

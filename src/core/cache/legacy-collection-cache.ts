@@ -1,7 +1,8 @@
 /**
- * Read-through cache for the legacy collection endpoints
- * (`GET /api/v1/phase{3,4,5}/legacy?collection=…`), which most admin pages
- * use to load whole collections.
+ * Read-through cache for the legacy collection endpoints, which most admin
+ * pages use to load whole collections:
+ *   phase2: GET /api/v1/erp/legacy/{catalog/<type>,ingredients,recipes}
+ *   phase3-5: GET /api/v1/phase{3,4,5}/legacy?collection=…
  *
  * Design (fail-open, built on redis-cache.ts):
  *  - Each collection has a VERSION token. Cached lists are stored under
@@ -19,7 +20,7 @@ import { withSystemTx } from "@/src/core/db/tenant-tx";
 import type { SqlClient } from "@/src/core/db/types";
 import { cacheGetJson, cacheSetJson, type CacheHitSource } from "@/src/core/cache/redis-cache";
 
-export type LegacyPhase = "phase3" | "phase4" | "phase5";
+export type LegacyPhase = "phase2" | "phase3" | "phase4" | "phase5";
 
 const KEY_PREFIX = "legacy:v1";
 /** Lifetime of a cached list. Also the worst-case staleness for writes this server can't see (offline sync scripts, Firestore-only writes). */
@@ -30,6 +31,7 @@ export const LEGACY_LIST_MAX_CACHE_BYTES = 5 * 1024 * 1024;
 
 /** Never cached: written every few seconds/minutes by trackers, or realtime by nature, or kept out on purpose. */
 const UNCACHED: Record<LegacyPhase, ReadonlySet<string>> = {
+  phase2: new Set(),
   // dailyDispatch is left uncached until the Dispatch page is reviewed separately (its workflow is protected).
   phase3: new Set(["dailyDispatch"]),
   phase4: new Set(["login_sessions", "attendance_sessions"]),
@@ -38,6 +40,8 @@ const UNCACHED: Record<LegacyPhase, ReadonlySet<string>> = {
 
 /** Collections whose list results depend on the same tables: a write to one invalidates all. */
 const GROUPS: Record<LegacyPhase, ReadonlyArray<ReadonlyArray<string>>> = {
+  // phase2: catalog types share one table but each list filters by its own entity_type, so no groups.
+  phase2: [],
   phase3: [
     ["companies", "vendors", "buildings"], // core_tenancy.organizations + org_locations; buildings map company ids
     ["mealPlans", "subMealPlans", "categories", "menuItems"], // client_meal.legacy_menu_catalog

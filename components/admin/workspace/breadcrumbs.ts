@@ -1,8 +1,20 @@
-import { ADMIN_CATEGORIES, ADMIN_NAVIGATION, ECOSYSTEM_TABS } from "@/components/admin/nav-registry"
+import { ADMIN_CATEGORIES, ADMIN_NAVIGATION, ECOSYSTEM_TABS, type AdminNavItem } from "@/components/admin/nav-registry"
 
 export interface WorkspaceCrumb {
   label: string
   href?: string
+}
+
+function normalizePath(pathname: string | null | undefined): string {
+  return (pathname || "").split("?")[0].replace(/\/+$/, "") || "/admin"
+}
+
+/** The nav registry entry for this path (longest matching href), or undefined. */
+export function resolveWorkspaceNavItem(pathname: string | null | undefined): AdminNavItem | undefined {
+  const path = normalizePath(pathname)
+  if (path === "/admin") return ADMIN_NAVIGATION.find((item) => item.href === "/admin")
+  return ADMIN_NAVIGATION.filter((item) => item.href !== "/admin" && (path === item.href || path.startsWith(`${item.href}/`)))
+    .sort((a, b) => b.href.length - a.href.length)[0]
 }
 
 /**
@@ -12,12 +24,11 @@ export interface WorkspaceCrumb {
  * resolves to its own entry and not to /admin/company-menus.
  */
 export function resolveWorkspaceBreadcrumbs(pathname: string | null | undefined): WorkspaceCrumb[] {
-  const path = (pathname || "").split("?")[0].replace(/\/+$/, "") || "/admin"
+  const path = normalizePath(pathname)
   const crumbs: WorkspaceCrumb[] = [{ label: "Admin", href: "/admin" }]
   if (path === "/admin") return crumbs
 
-  const match = ADMIN_NAVIGATION.filter((item) => item.href !== "/admin" && (path === item.href || path.startsWith(`${item.href}/`)))
-    .sort((a, b) => b.href.length - a.href.length)[0]
+  const match = resolveWorkspaceNavItem(path)
 
   if (!match) {
     const lastSegment = path.split("/").filter(Boolean).pop() || ""

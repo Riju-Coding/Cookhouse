@@ -65,10 +65,6 @@ export default function DefaultsPage() {
     }
   }
 
-  if (loading) {
-    return <div>Loading...</div>
-  }
-
   return (
     <CrudTable
       title="Defaults"
@@ -82,6 +78,9 @@ export default function DefaultsPage() {
       onAdd={handleAdd}
       onEdit={handleEdit}
       onDelete={handleDelete}
+      initialLoading={loading}
+      onRefresh={loadDefaults}
+      cacheCollection="defaults"
     />
   )
 }

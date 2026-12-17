@@ -7,7 +7,10 @@ import { typesService, type Type } from "@/lib/firestore"
 const typesFormFields = [
   { name: "name", label: "Type Name", type: "text" as const, required: true },
   { name: "description", label: "Description", type: "text" as const, required: false },
-  { name: "status", label: "Status", type: "select" as const, required: true, options: ["Active", "Inactive"] },
+  { name: "status", label: "Status", type: "select" as const, required: true, options: [
+    { value: "Active", label: "Active" },
+    { value: "Inactive", label: "Inactive" },
+  ] },
 ]
 
 export default function TypesPage() {
@@ -56,10 +59,6 @@ export default function TypesPage() {
     }
   }
 
-  if (loading) {
-    return <div>Loading...</div>
-  }
-
   return (
     <CrudTable
       title="Types"
@@ -73,6 +72,9 @@ export default function TypesPage() {
       onAdd={handleAdd}
       onEdit={handleEdit}
       onDelete={handleDelete}
+      initialLoading={loading}
+      onRefresh={loadTypes}
+      cacheCollection="types"
     />
   )
 }

@@ -8,8 +8,10 @@ export default function BrandsPage() {
   const [brands, setBrands] = useState<Brand[]>([])
   const [loading, setLoading] = useState(false)
 
+  const [initialLoading, setInitialLoading] = useState(true)
+
   useEffect(() => {
-    loadBrands()
+    loadBrands().finally(() => setInitialLoading(false))
   }, [])
 
   const loadBrands = async () => {
@@ -72,6 +74,9 @@ export default function BrandsPage() {
       onEdit={handleEdit}
       onDelete={handleDelete}
       loading={loading}
+      initialLoading={initialLoading}
+      onRefresh={loadBrands}
+      cacheCollection="brands"
     />
   )
 }

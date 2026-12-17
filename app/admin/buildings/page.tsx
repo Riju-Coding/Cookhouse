@@ -221,22 +221,19 @@ export default function BuildingsPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-gray-900">Buildings</h1>
-        <p className="text-gray-600">Manage building information and company associations</p>
-      </div>
-
-      <CrudTable
-        title="Buildings"
-        data={buildings}
-        columns={columns}
-        formFields={formFields}
-        onAdd={handleAdd}
-        onEdit={handleEdit}
-        onDelete={handleDelete}
-        loading={loading}
-      />
-    </div>
+    <CrudTable
+      title="Buildings"
+      description="Manage building information and company associations"
+      data={buildings}
+      columns={columns}
+      formFields={formFields}
+      onAdd={handleAdd}
+      onEdit={handleEdit}
+      onDelete={handleDelete}
+      loading={loading}
+      initialLoading={loading && buildings.length === 0}
+      onRefresh={fetchData}
+      cacheCollection="buildings"
+    />
   )
 }

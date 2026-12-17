@@ -6,7 +6,7 @@ import { ChevronRight, Database, Download, Filter, Plus, Radio, RefreshCw, type 
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { describeCacheStatus, type WorkspaceCacheMeta } from "./cache-status"
-import { resolveWorkspaceBreadcrumbs, type WorkspaceCrumb } from "./breadcrumbs"
+import { resolveWorkspaceBreadcrumbs, resolveWorkspaceNavItem, type WorkspaceCrumb } from "./breadcrumbs"
 import { TONE_CLASSES } from "./tones"
 import { TopFetchProgressBar } from "./top-fetch-progress-bar"
 
@@ -18,6 +18,7 @@ export function WorkspacePageShell({ children, className }: { children: React.Re
 export interface WorkspaceHeaderProps {
   title: string
   description?: React.ReactNode
+  /** Defaults to the icon of this page's nav menu entry. */
   icon?: LucideIcon
   /** Override the trail; by default it is built from the nav registry and current path. */
   breadcrumbs?: WorkspaceCrumb[]
@@ -51,7 +52,7 @@ export interface WorkspaceHeaderProps {
 export function WorkspaceHeader({
   title,
   description,
-  icon: Icon,
+  icon,
   breadcrumbs,
   recordCount,
   recordLabel = "records",
@@ -72,6 +73,7 @@ export function WorkspaceHeader({
 }: WorkspaceHeaderProps) {
   const pathname = usePathname()
   const trail = breadcrumbs ?? resolveWorkspaceBreadcrumbs(pathname)
+  const Icon = icon ?? resolveWorkspaceNavItem(pathname)?.icon
   const cacheBadge = describeCacheStatus(cache)
 
   return (

@@ -9,8 +9,10 @@ export default function SubBrandsPage() {
   const [brands, setBrands] = useState<Brand[]>([])
   const [loading, setLoading] = useState(false)
 
+  const [initialLoading, setInitialLoading] = useState(true)
+
   useEffect(() => {
-    loadData()
+    loadData().finally(() => setInitialLoading(false))
   }, [])
 
   const loadData = async () => {
@@ -89,6 +91,9 @@ export default function SubBrandsPage() {
       onEdit={handleEdit}
       onDelete={handleDelete}
       loading={loading}
+      initialLoading={initialLoading}
+      onRefresh={loadData}
+      cacheCollection="subBrands"
     />
   )
 }

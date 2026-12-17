@@ -140,22 +140,19 @@ export default function CategoriesPage() {
     },
   ]
 
-  if (loading) {
-    return <div className="p-6">Loading...</div>
-  }
-
   return (
-    <div className="p-6">
-      <CrudTable
-        title="Categories"
-        description="Manage categories for menu items, ingredients, services and more"
-        data={categories}
-        columns={columns}
-        formFields={formFields}
-        onAdd={handleAdd}
-        onEdit={handleEdit}
-        onDelete={handleDelete}
-      />
-    </div>
+    <CrudTable
+      title="Categories"
+      description="Manage categories for menu items, ingredients, services and more"
+      data={categories}
+      columns={columns}
+      formFields={formFields}
+      onAdd={handleAdd}
+      onEdit={handleEdit}
+      onDelete={handleDelete}
+      initialLoading={loading && categories.length === 0}
+      onRefresh={loadCategories}
+      cacheCollection="categories"
+    />
   )
 }

@@ -336,6 +336,7 @@ export default function TeamManagementPage() {
             <CardContent className="pt-6">
               <CrudTable
                 title="Entity Users"
+                variant="embedded"
                 data={users}
                 columns={userColumns}
                 formFields={userFields}
@@ -352,6 +353,7 @@ export default function TeamManagementPage() {
             <CardContent className="pt-6">
               <CrudTable
                 title="Entity Roles"
+                variant="embedded"
                 data={roles}
                 columns={roleColumns}
                 formFields={roleFields}

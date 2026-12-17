@@ -8,8 +8,10 @@ export default function TaxTemplatesPage() {
   const [taxTemplates, setTaxTemplates] = useState<TaxTemplate[]>([])
   const [loading, setLoading] = useState(false)
 
+  const [initialLoading, setInitialLoading] = useState(true)
+
   useEffect(() => {
-    loadTaxTemplates()
+    loadTaxTemplates().finally(() => setInitialLoading(false))
   }, [])
 
   const loadTaxTemplates = async () => {
@@ -78,6 +80,9 @@ export default function TaxTemplatesPage() {
       onEdit={handleEdit}
       onDelete={handleDelete}
       loading={loading}
+      initialLoading={initialLoading}
+      onRefresh={loadTaxTemplates}
+      cacheCollection="taxTemplates"
     />
   )
 }
