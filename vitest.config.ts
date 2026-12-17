@@ -9,6 +9,10 @@ export default defineConfig({
     testTimeout: 45000,
     hookTimeout: 60000,
   },
+  // tsconfig keeps jsx: "preserve" for Next.js; tests compile JSX themselves.
+  oxc: {
+    jsx: { runtime: "automatic" },
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "."),

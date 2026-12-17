@@ -322,7 +322,7 @@ export function InhouseEnterpriseShell({
   );
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-slate-50 [--workspace-sticky-top:4rem]">
       <NextTopLoader color="#4f46e5" height={3} showSpinner={false} />
       <ActivityTracker />
 

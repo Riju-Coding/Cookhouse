@@ -9,6 +9,7 @@
     "start": "next start",
     "test": "vitest run",
     "test:watch": "vitest",
+    "typecheck": "node --max-old-space-size=6144 node_modules/typescript/bin/tsc --noEmit",
     "db:migrate": "node scripts/db-migrate.mjs",
     "db:sync-firestore": "node scripts/sync-firestore-to-pg.mjs",
     "wsl:pg-start": "wsl -d Ubuntu-22.04 -u root -- service postgresql start",
