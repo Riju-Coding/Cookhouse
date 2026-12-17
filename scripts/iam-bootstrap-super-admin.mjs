@@ -172,7 +172,7 @@ async function main() {
 
     await client.query(
       `INSERT INTO core_platform.audit_logs (id, tenant_id, actor_user_id, action, resource_type, resource_id, diff_json)
-       VALUES ($1, NULL, $2, 'iam.super_admin.bootstrapped', 'user', $2, $3::jsonb)`,
+       VALUES ($1, NULL, $2::uuid, 'iam.super_admin.bootstrapped', 'user', $2::text, $3::jsonb)`,
       [crypto.randomUUID(), user.id, JSON.stringify({ email: EMAIL, steps: plan })]
     );
 
