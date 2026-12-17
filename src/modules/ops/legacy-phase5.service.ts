@@ -1,10 +1,19 @@
 import type { SqlClient } from "@/src/core/db/types";
-import { withSystemTx } from "@/src/core/db/tenant-tx";
+import {
+  createTrackedSystemTx,
+  legacyListScopeKey,
+  noteLegacyWrite,
+  readLegacyListCached,
+  type LegacyListResult,
+} from "@/src/core/cache/legacy-collection-cache";
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import { uuidv7 } from "@/src/core/security/crypto";
 import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
 import { publishLiveEvent } from "@/src/core/realtime/event-bus";
+
+// Same as withSystemTx, but clears the read cache for every collection the transaction wrote to, after it commits.
+const withSystemTx = createTrackedSystemTx("phase5");
 
 export const PHASE5_COLLECTIONS = new Set([
   "complianceForms",
@@ -425,6 +434,7 @@ async function upsertInTx(
   incoming: Record<string, unknown>,
   merge: boolean
 ): Promise<Record<string, any>> {
+  noteLegacyWrite(client, col);
   const sanitized = sanitizeJsonSafe(stripMeta(incoming)) || {};
   const existing = merge ? await getOneInTx(client, col, id) : null;
   const payload = merge && existing ? { ...stripMeta(existing), ...sanitized } : sanitized;
@@ -767,6 +777,7 @@ async function upsertInTx(
 }
 
 async function deleteInTx(client: SqlClient, col: Phase5Collection, id: string): Promise<void> {
+  noteLegacyWrite(client, col);
   const tableMap: Record<Phase5Collection, [string, string]> = {
     complianceForms: ["itam_grc.legacy_compliance_forms", "legacy_fs_id"],
     complianceSubForms: ["itam_grc.legacy_compliance_sub_forms", "legacy_fs_id"],
@@ -798,6 +809,15 @@ export async function listPhase5Docs(
   collection: string,
   opts?: { limit?: number }
 ): Promise<Array<Record<string, any>>> {
+  return (await listPhase5DocsWithCacheMeta(caller, collection, opts)).items;
+}
+
+/** Same rows as listPhase5Docs, read through the Redis/memory cache, plus where they came from. */
+export async function listPhase5DocsWithCacheMeta(
+  caller: LegacyCallerContext,
+  collection: string,
+  opts?: { limit?: number }
+): Promise<LegacyListResult<Record<string, any>>> {
   const col = assertPhase5Collection(collection);
   assertPhase5ReadAccess(caller, col);
   await ensureCoreDbReady();
@@ -807,7 +827,8 @@ export async function listPhase5Docs(
       ? caller.legacyUserId
       : null;
 
-  return withSystemTx((tx) => getAllInTx(tx, col, { ...opts, userIdFilter }));
+  const scope = legacyListScopeKey({ user: userIdFilter, limit: opts?.limit });
+  return readLegacyListCached("phase5", col, scope, () => withSystemTx((tx) => getAllInTx(tx, col, { ...opts, userIdFilter })));
 }
 
 export async function getPhase5Doc(

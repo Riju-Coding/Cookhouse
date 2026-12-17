@@ -1,11 +1,20 @@
 import type { SqlClient } from "@/src/core/db/types";
 import type { MenuPlanningRule } from "@/lib/types";
-import { withSystemTx } from "@/src/core/db/tenant-tx";
+import {
+  createTrackedSystemTx,
+  legacyListScopeKey,
+  noteLegacyWrite,
+  readLegacyListCached,
+  type LegacyListResult,
+} from "@/src/core/cache/legacy-collection-cache";
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import { uuidv7 } from "@/src/core/security/crypto";
 import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
 import { publishLiveEvent } from "@/src/core/realtime/event-bus";
+
+// Same as withSystemTx, but clears the read cache for every collection the transaction wrote to, after it commits.
+const withSystemTx = createTrackedSystemTx("phase3");
 
 export const PHASE3_COLLECTIONS = new Set([
   "companies",
@@ -311,6 +320,7 @@ async function upsertInTx(
   rawData: Record<string, unknown>,
   merge = true
 ): Promise<Record<string, any>> {
+  noteLegacyWrite(client, col);
   const clean = stripMeta(rawData);
   const payloadJson = JSON.stringify(clean);
 
@@ -805,6 +815,7 @@ async function upsertInTx(
 }
 
 async function deleteInTx(client: SqlClient, col: Phase3Collection, id: string): Promise<void> {
+  noteLegacyWrite(client, col);
   if (col === "companies" || col === "vendors") {
     const orgType = col === "vendors" ? "VENDOR" : "CLIENT";
     await client.query(
@@ -856,9 +867,14 @@ async function deleteInTx(client: SqlClient, col: Phase3Collection, id: string):
 // ─── Public Service API ──────────────────────────────────────────────────────
 
 export async function listPhase3Docs(colRaw: string): Promise<Array<Record<string, any>>> {
+  return (await listPhase3DocsWithCacheMeta(colRaw)).items;
+}
+
+/** Same rows as listPhase3Docs, read through the Redis/memory cache, plus where they came from. */
+export async function listPhase3DocsWithCacheMeta(colRaw: string): Promise<LegacyListResult<Record<string, any>>> {
   const col = assertPhase3Collection(colRaw);
   await ensureCoreDbReady();
-  return withSystemTx((client) => getAllInTx(client, col));
+  return readLegacyListCached("phase3", col, legacyListScopeKey({}), () => withSystemTx((client) => getAllInTx(client, col)));
 }
 
 export async function getPhase3Doc(colRaw: string, id: string): Promise<Record<string, any> | null> {

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
+import { invalidateLegacyCollections } from "@/src/core/cache/legacy-collection-cache";
 import type { TenantContext } from "@/src/core/db/types";
 import { authorize } from "@/src/core/iam/policy";
 import { recordAuditInTx } from "@/src/core/audit/audit.service";
@@ -25,7 +26,7 @@ export async function setTenantFeatureFlags(
   authorize(ctx, "platform.flags:manage", { tenantId: ctx.tenantId });
   const parsed = UpdateFeatureFlagsSchema.parse({ flags });
 
-  return withSystemTx(async (tx) => {
+  const legacyCacheResult = await withSystemTx(async (tx) => {
     const current = await tx.query<{ feature_flags: Record<string, boolean> }>(
       "SELECT feature_flags FROM core_tenancy.organizations WHERE id = $1",
       [ctx.tenantId]
@@ -48,4 +49,7 @@ export async function setTenantFeatureFlags(
 
     return merged;
   });
+  // The legacy companies/vendors/buildings lists read these tables through a cache.
+  await invalidateLegacyCollections("phase3", ["companies", "vendors", "buildings"]);
+  return legacyCacheResult;
 }

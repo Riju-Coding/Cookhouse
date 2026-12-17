@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { withSystemTx, withTenantTx } from "@/src/core/db/tenant-tx";
+import { invalidateLegacyCollections } from "@/src/core/cache/legacy-collection-cache";
 import type { OrgType, TenantContext } from "@/src/core/db/types";
 import { encryptSecret, uuidv7 } from "@/src/core/security/crypto";
 import { ConflictError, NotFoundError } from "@/src/core/errors/problem";
@@ -477,7 +478,7 @@ export async function provisionOrganization(
   }
   const input = CreateOrganizationSchema.parse(rawInput);
 
-  return withSystemTx(async (tx) => {
+  const legacyCacheResult = await withSystemTx(async (tx) => {
     const dup = await tx.query("SELECT id FROM core_tenancy.organizations WHERE slug = $1", [input.slug]);
     if (dup.rowCount > 0) {
       throw new ConflictError(`Organization slug '${input.slug}' already exists.`);
@@ -515,6 +516,9 @@ export async function provisionOrganization(
 
     return { id, ...input, pan: undefined, status: "ACTIVE" as const };
   });
+  // The legacy companies/vendors/buildings lists read these tables through a cache.
+  await invalidateLegacyCollections("phase3", ["companies", "vendors", "buildings"]);
+  return legacyCacheResult;
 }
 
 export const CreateLocationSchema = z.object({
@@ -544,7 +548,7 @@ export async function createLocation(
   authorize(ctx, "org.location:manage", { tenantId: ctx.tenantId });
   const input = CreateLocationSchema.parse(rawInput);
 
-  return withTenantTx(ctx, async (tx) => {
+  const legacyCacheResult = await withTenantTx(ctx, async (tx) => {
     if (input.parentId) {
       const parentCheck = await tx.query(
         "SELECT id FROM core_tenancy.org_locations WHERE id = $1 AND tenant_id = $2",
@@ -586,6 +590,9 @@ export async function createLocation(
 
     return { id, tenantId: ctx.tenantId, ...input };
   });
+  // The legacy companies/vendors/buildings lists read these tables through a cache.
+  await invalidateLegacyCollections("phase3", ["companies", "vendors", "buildings"]);
+  return legacyCacheResult;
 }
 
 export async function listLocations(ctx: TenantContext) {

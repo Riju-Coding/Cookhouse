@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { withLegacyIamHandler } from "@/src/core/iam/legacy-http";
 import { UnauthorizedError, ValidationError } from "@/src/core/errors/problem";
-import { createPhase4Doc, listPhase4Docs } from "@/src/modules/workforce/legacy-phase4.service";
+import { legacyCacheHeaders } from "@/src/core/cache/legacy-collection-cache";
+import { createPhase4Doc, listPhase4DocsWithCacheMeta } from "@/src/modules/workforce/legacy-phase4.service";
 
 export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
   if (!caller) throw new UnauthorizedError("Authentication required");
@@ -14,12 +15,12 @@ export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, cal
   const sinceIso = sp.get("sinceIso") || undefined;
   const untilIso = sp.get("untilIso") || undefined;
 
-  const items = await listPhase4Docs(caller, collection, {
+  const result = await listPhase4DocsWithCacheMeta(caller, collection, {
     ...(limit && Number.isFinite(limit) ? { limit } : {}),
     ...(sinceIso ? { sinceIso } : {}),
     ...(untilIso ? { untilIso } : {}),
   });
-  return NextResponse.json({ items });
+  return NextResponse.json({ items: result.items }, { headers: legacyCacheHeaders(result) });
 });
 
 export const POST = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {

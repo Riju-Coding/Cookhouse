@@ -1,10 +1,19 @@
 import type { SqlClient } from "@/src/core/db/types";
-import { withSystemTx } from "@/src/core/db/tenant-tx";
+import {
+  createTrackedSystemTx,
+  legacyListScopeKey,
+  noteLegacyWrite,
+  readLegacyListCached,
+  type LegacyListResult,
+} from "@/src/core/cache/legacy-collection-cache";
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import { uuidv7 } from "@/src/core/security/crypto";
 import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
 import { publishLiveEvent } from "@/src/core/realtime/event-bus";
+
+// Same as withSystemTx, but clears the read cache for every collection the transaction wrote to, after it commits.
+const withSystemTx = createTrackedSystemTx("phase4");
 
 export const PHASE4_COLLECTIONS = new Set([
   "employees",
@@ -403,6 +412,7 @@ async function upsertInTx(
   incoming: Record<string, unknown>,
   merge: boolean
 ): Promise<Record<string, any>> {
+  noteLegacyWrite(client, col);
   const sanitized = sanitizeJsonSafe(stripMeta(incoming)) || {};
   const existing = merge ? await getOneInTx(client, col, id) : null;
   const payload = merge && existing ? { ...stripMeta(existing), ...sanitized } : sanitized;
@@ -631,6 +641,7 @@ async function upsertInTx(
 }
 
 async function deleteInTx(client: SqlClient, col: Phase4Collection, id: string): Promise<void> {
+  noteLegacyWrite(client, col);
   switch (col) {
     case "employees":
       await client.query("DELETE FROM hrms.legacy_employees WHERE legacy_fs_id = $1", [id]);
@@ -674,6 +685,15 @@ export async function listPhase4Docs(
   collection: string,
   opts?: { limit?: number; sinceIso?: string; untilIso?: string }
 ): Promise<Array<Record<string, any>>> {
+  return (await listPhase4DocsWithCacheMeta(caller, collection, opts)).items;
+}
+
+/** Same rows as listPhase4Docs, read through the Redis/memory cache, plus where they came from. */
+export async function listPhase4DocsWithCacheMeta(
+  caller: LegacyCallerContext,
+  collection: string,
+  opts?: { limit?: number; sinceIso?: string; untilIso?: string }
+): Promise<LegacyListResult<Record<string, any>>> {
   const col = assertPhase4Collection(collection);
   assertPhase4ReadCollectionAccess(caller, col);
   await ensureCoreDbReady();
@@ -685,7 +705,13 @@ export async function listPhase4Docs(
       ? caller.legacyUserId
       : null;
 
-  return withSystemTx((tx) => getAllInTx(tx, col, { ...opts, userIdFilter }));
+  const scope = legacyListScopeKey({
+    user: userIdFilter,
+    limit: opts?.limit,
+    since: opts?.sinceIso,
+    until: opts?.untilIso,
+  });
+  return readLegacyListCached("phase4", col, scope, () => withSystemTx((tx) => getAllInTx(tx, col, { ...opts, userIdFilter })));
 }
 
 export async function getPhase4Doc(

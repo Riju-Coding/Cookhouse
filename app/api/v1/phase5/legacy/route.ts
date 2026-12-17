@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { withLegacyIamHandler } from "@/src/core/iam/legacy-http";
 import { UnauthorizedError, ValidationError } from "@/src/core/errors/problem";
-import { createPhase5Doc, listPhase5Docs } from "@/src/modules/ops/legacy-phase5.service";
+import { legacyCacheHeaders } from "@/src/core/cache/legacy-collection-cache";
+import { createPhase5Doc, listPhase5DocsWithCacheMeta } from "@/src/modules/ops/legacy-phase5.service";
 
 export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
   if (!caller) throw new UnauthorizedError("Authentication required");
@@ -10,10 +11,10 @@ export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, cal
   if (!collection) throw new ValidationError("collection query param is required");
   const limitParam = sp.get("limit");
   const limit = limitParam ? Number(limitParam) : undefined;
-  const items = await listPhase5Docs(caller, collection, {
+  const result = await listPhase5DocsWithCacheMeta(caller, collection, {
     ...(limit && Number.isFinite(limit) ? { limit } : {}),
   });
-  return NextResponse.json({ items });
+  return NextResponse.json({ items: result.items }, { headers: legacyCacheHeaders(result) });
 });
 
 export const POST = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {

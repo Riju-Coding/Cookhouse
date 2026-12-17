@@ -1,17 +1,18 @@
 import { NextResponse } from "next/server";
 import { withLegacyIamHandler } from "@/src/core/iam/legacy-http";
 import { UnauthorizedError, ValidationError } from "@/src/core/errors/problem";
+import { legacyCacheHeaders } from "@/src/core/cache/legacy-collection-cache";
 import {
   createPhase3Doc,
-  listPhase3Docs,
+  listPhase3DocsWithCacheMeta,
 } from "@/src/modules/client-meal/legacy-phase3.service";
 
 export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
   if (!caller) throw new UnauthorizedError("Authentication required");
   const collection = req.nextUrl.searchParams.get("collection") || "";
   if (!collection) throw new ValidationError("collection query param is required");
-  const items = await listPhase3Docs(collection);
-  return NextResponse.json({ items });
+  const result = await listPhase3DocsWithCacheMeta(collection);
+  return NextResponse.json({ items: result.items }, { headers: legacyCacheHeaders(result) });
 });
 
 export const POST = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {

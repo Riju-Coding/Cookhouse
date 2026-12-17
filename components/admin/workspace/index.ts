@@ -30,6 +30,7 @@ export {
 } from "./skeletons"
 export { TopFetchProgressBar } from "./top-fetch-progress-bar"
 export { useAsyncAction, runGuardedAction, type AsyncActionState } from "./use-async-action"
+export { useLegacyCacheMeta } from "./use-legacy-cache-meta"
 export { describeCacheStatus, readCacheMetaFromHeaders, type WorkspaceCacheMeta, type WorkspaceDataSource, type CacheBadgeView } from "./cache-status"
 export { resolveWorkspaceBreadcrumbs, type WorkspaceCrumb } from "./breadcrumbs"
 export { TONE_CLASSES, statusTone, type WorkspaceTone } from "./tones"

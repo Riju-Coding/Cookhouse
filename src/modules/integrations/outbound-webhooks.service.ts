@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { z } from "zod";
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
+import { invalidateLegacyCollections } from "@/src/core/cache/legacy-collection-cache";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
 import { decryptSecret, encryptSecret, randomToken, uuidv7 } from "@/src/core/security/crypto";
@@ -207,6 +208,7 @@ export async function registerOutboundWebhook(
       [subsSettingKey(orgKey), JSON.stringify({ items: updated })]
     );
   });
+  await invalidateLegacyCollections("phase4", ["settings"]);
 
   return {
     id: entry.id,
@@ -255,6 +257,7 @@ export async function deleteOutboundWebhook(
       [subsSettingKey(orgKey), JSON.stringify({ items: filtered })]
     );
   });
+  await invalidateLegacyCollections("phase4", ["settings"]);
 
   return { deleted: true as const, webhookId, orgKey };
 }
@@ -359,6 +362,7 @@ export async function dispatchOutboundWebhookEvent(
         [deliveriesSettingKey(orgKey), JSON.stringify({ items: updated })]
       );
     });
+    await invalidateLegacyCollections("phase4", ["settings"]);
   }
 
   return {

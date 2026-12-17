@@ -1,4 +1,5 @@
 import { auth } from "@/lib/firebase";
+import { recordLegacyCacheMeta } from "@/lib/legacy-cache-meta";
 
 function readCsrfCookie(): string {
   if (typeof document === "undefined") return "";
@@ -41,6 +42,7 @@ export async function legacyIamFetch<T = any>(path: string, init: RequestInit = 
     const errBody = await res.json().catch(() => ({}));
     throw new Error(errBody.detail || errBody.title || `IAM API failed (${res.status})`);
   }
+  recordLegacyCacheMeta(path, res.headers);
   return (await res.json()) as T;
 }
 

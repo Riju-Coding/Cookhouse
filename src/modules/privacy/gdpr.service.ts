@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
+import { invalidateLegacyCollections } from "@/src/core/cache/legacy-collection-cache";
 import { ForbiddenError, NotFoundError } from "@/src/core/errors/problem";
 import type { LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
 import { sha256Hex } from "@/src/core/security/crypto";
@@ -166,7 +167,7 @@ export async function anonymizeUserPii(
 
   await ensureCoreDbReady();
 
-  return withSystemTx(async (tx) => {
+  const erasure = await withSystemTx(async (tx) => {
     const profileRes = await tx.query<{
       legacy_fs_id: string;
       core_user_id: string | null;
@@ -301,4 +302,10 @@ export async function anonymizeUserPii(
       ledgerPreservation: "Financial invoices, attendance totals, and operational records preserved in pseudonymized form.",
     };
   });
+  // Erased PII must not survive in cached lists.
+  await Promise.all([
+    invalidateLegacyCollections("phase4", ["employees", "login_sessions"]),
+    invalidateLegacyCollections("phase5", ["tickets"]),
+  ]);
+  return erasure;
 }
