@@ -69,6 +69,10 @@ export const PERMISSION_ROUTES: ReadonlyArray<{ route: string; anyOf: readonly s
     route: "/admin/stock-management",
     anyOf: ["stock.ledger:view", "stock.purchase:view", "stock.issue:view", "stock.opening:view"],
   },
+  {
+    route: "/admin/inhouse-devops-pm",
+    anyOf: ["devops.release:test", "devops.deploy:request", "devops.release:approve", "devops.vault:manage"],
+  },
 ];
 
 export function routesForPermissions(permissions: ReadonlySet<string>): string[] {

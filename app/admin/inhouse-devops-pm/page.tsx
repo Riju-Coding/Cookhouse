@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { AdminLayout } from "@/components/admin/admin-layout";
+import { ReleasePipeline } from "@/components/devops/release-pipeline";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -164,8 +165,11 @@ export default function InhouseDevopsPmPage() {
         {statusMsg && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800">{statusMsg}</div>}
         {errorMsg && <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">{errorMsg}</div>}
 
-        <Tabs defaultValue="tickets_meetings">
-          <TabsList className="grid w-full grid-cols-2 md:grid-cols-5 h-auto">
+        <Tabs defaultValue="pipeline">
+          <TabsList className="grid w-full grid-cols-2 md:grid-cols-6 h-auto">
+            <TabsTrigger value="pipeline" className="gap-1.5">
+              <GitBranch className="h-4 w-4" /> Release Pipeline
+            </TabsTrigger>
             <TabsTrigger value="tickets_meetings" className="gap-1.5">
               <Ticket className="h-4 w-4" /> Tickets &amp; Outlook ({tickets.length})
             </TabsTrigger>
@@ -182,6 +186,10 @@ export default function InhouseDevopsPmPage() {
               <ShieldAlert className="h-4 w-4" /> Risk &amp; GRC ({itamData.risks?.length ?? 0})
             </TabsTrigger>
           </TabsList>
+
+          <TabsContent value="pipeline" className="mt-4">
+            <ReleasePipeline />
+          </TabsContent>
 
           <TabsContent value="tickets_meetings" className="mt-4 space-y-4">
             <div className="grid gap-4 lg:grid-cols-2">

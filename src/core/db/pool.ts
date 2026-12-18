@@ -185,6 +185,24 @@ export async function runInTransaction<T>(fn: (client: SqlClient) => Promise<T>)
   }
 }
 
+/**
+ * Runs `fn` on ONE connection for its whole duration (no transaction is opened), so
+ * session-level state such as `pg_advisory_lock` holds across statements. PGlite is a
+ * single connection already.
+ */
+export async function withDedicatedConnection<T>(fn: (client: SqlClient) => Promise<T>): Promise<T> {
+  const env = getEnv();
+  if (env.INHOUSE_DB_ENGINE === "pg") {
+    const client = await (await getPgPool()).connect();
+    try {
+      return await fn(wrapPgClient(client));
+    } finally {
+      client.release();
+    }
+  }
+  return fn(wrapPglite(await getPglite()));
+}
+
 export async function getRawSqlClient(): Promise<SqlClient> {
   const env = getEnv();
   if (env.INHOUSE_DB_ENGINE === "pg") {

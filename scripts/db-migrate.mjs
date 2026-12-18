@@ -58,6 +58,10 @@ async function main() {
     .filter((f) => f.endsWith(".sql"))
     .sort();
 
+  // Same lock as the app's boot-time runner (src/core/db/migrator.ts): never two at once.
+  // Session-level, released when the connection closes at the end of this script.
+  await client.query("SELECT pg_advisory_lock(hashtext('inhousefm.schema_migrations'))");
+
   const existingRes = await client.query("SELECT filename, sha256 FROM core_platform.schema_migrations");
   const existing = new Map(existingRes.rows.map((r) => [r.filename, r.sha256]));
 

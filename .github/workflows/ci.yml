@@ -1,0 +1,60 @@
+# CI: runs on every push and pull request. Vercel builds and deploys separately
+# (Preview for branches, Production for main); the Release Pipeline in the admin
+# DevOps page reads both and shows them per environment.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Tests and typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NODE_ENV: test
+      INHOUSE_DB_ENGINE: pglite
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Unit and integration tests (PGlite, no external services)
+        run: pnpm exec vitest run --maxWorkers=2
+
+      - name: Typecheck (must not add new errors)
+        run: node scripts/typecheck-gate.mjs
+
+      - name: Migration files are unchanged once applied
+        run: |
+          # Applied migrations are checksummed on boot: editing one breaks every server.
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$base" 2>/dev/null; then
+            changed=$(git diff --name-only --diff-filter=MD "$base" HEAD -- db/migrations || true)
+            if [ -n "$changed" ]; then
+              echo "Existing migration files were modified or deleted:"; echo "$changed"
+              echo "Add a new migration instead."; exit 1
+            fi
+          fi
