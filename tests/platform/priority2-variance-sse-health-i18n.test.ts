@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resetEnvCacheForTest } from "@/src/core/config/env";
+import { setStockClockForTest } from "@/src/modules/vendor-erp/stock-change-audit.service";
 import { closeDbPools, resetTestDatabase, resolvePgSslConfig } from "@/src/core/db/pool";
 import { runMigrations } from "@/src/core/db/migrator";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
@@ -61,6 +62,8 @@ const employeeCaller: LegacyCallerContext = {
 
 describe("Priority 2 — Dispatch Stock Variance, Live SSE Bus, DB SSL & i18n Foundation", () => {
   beforeAll(async () => {
+    // Fixed test dates: pin "today" so they stay inside the open (no approval needed) window.
+    setStockClockForTest("2026-12-16");
     (process.env as Record<string, string | undefined>).NODE_ENV = "test";
     process.env.INHOUSE_DB_ENGINE = "pglite";
     resetEnvCacheForTest();
@@ -69,6 +72,7 @@ describe("Priority 2 — Dispatch Stock Variance, Live SSE Bus, DB SSL & i18n Fo
   });
 
   afterAll(async () => {
+    setStockClockForTest(null);
     await closeDbPools();
   });
 

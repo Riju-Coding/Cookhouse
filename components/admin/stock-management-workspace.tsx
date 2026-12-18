@@ -37,6 +37,10 @@ import {
 import { StockImportDialog, type StockImportMode } from "@/components/admin/stock-import-dialog"
 import { StockIngredientPicker } from "@/components/admin/stock-ingredient-picker"
 import { DispatchVarianceTab } from "@/components/admin/stock-dispatch-variance-tab"
+import { StockItemTrailDialog } from "@/components/admin/stock-item-trail-dialog"
+import { StockChangeReview } from "@/components/admin/stock-change-review"
+import { reportStockWriteError, StockReasonPromptHost } from "@/components/admin/stock-reason-prompt"
+import { stockChangeApi, type StockReviewSummary } from "@/lib/stock-change-client"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -81,6 +85,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShoppingCart,
   Sparkles,
   Trash2,
@@ -129,8 +134,11 @@ export function StockManagementWorkspace() {
     () => ({
       editOpening: hasPermission("stock.opening:edit"),
       createPurchase: hasPermission("stock.purchase:create"),
+      editPurchase: hasPermission("stock.purchase:edit"),
       deletePurchase: hasPermission("stock.purchase:delete"),
       createIssue: hasPermission("stock.issue:create"),
+      editIssue: hasPermission("stock.issue:edit"),
+      deleteIssue: hasPermission("stock.issue:delete"),
       manageDepartments: hasPermission("stock.department:manage"),
       importWorkbook: hasPermission("stock.import:run"),
       exportReports: hasPermission("stock.report:export"),
@@ -170,7 +178,8 @@ export function StockManagementWorkspace() {
   const [liveConnected, setLiveConnected] = useState(false)
 
   // Global Period & Tab State
-  const [activeTab, setActiveTab] = useState<"ledger" | "categories" | "issues" | "purchases" | "opening" | "variance">("ledger")
+  const [activeTab, setActiveTab] = useState<"ledger" | "categories" | "issues" | "purchases" | "opening" | "variance" | "review">("ledger")
+  const [reviewSummary, setReviewSummary] = useState<StockReviewSummary | null>(null)
   const [fromDate, setFromDate] = useState<string>(() => monthStartIso(todayIso()))
   const [toDate, setToDate] = useState<string>(() => todayIso())
   const [valuationMode, setValuationMode] = useState<"erp_rate" | "actual_purchase">("erp_rate")
@@ -280,6 +289,25 @@ export function StockManagementWorkspace() {
   useEffect(() => {
     loadAll(false)
   }, [loadAll])
+
+  // Change-review counts for the tab badge (ENG-0022), and ?tab=review from the alert emails.
+  const loadReviewSummary = useCallback(async () => {
+    try {
+      setReviewSummary(await stockChangeApi.summary())
+    } catch {
+      setReviewSummary(null)
+    }
+  }, [])
+  useEffect(() => {
+    void loadReviewSummary()
+    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("tab") === "review") {
+      setActiveTab("review")
+    }
+  }, [loadReviewSummary])
+  const reloadAfterChange = useCallback(async () => {
+    await loadAll(true)
+    await loadReviewSummary()
+  }, [loadAll, loadReviewSummary])
 
   // Warm Redis/memory cache when period or valuation mode changes and display smooth loading state
   useEffect(() => {
@@ -597,7 +625,7 @@ export function StockManagementWorkspace() {
       toast({ title: "Purchase Recorded", description: `+${purchConverted.qty} ${purchConverted.targetUnit} ${ing.name}` })
       await loadAll(true)
     } catch (err: any) {
-      toast({ title: "Save failed", description: err?.message, variant: "destructive" })
+      reportStockWriteError(err, "Save failed")
     } finally {
       setSavingPurch(false)
     }
@@ -720,7 +748,7 @@ export function StockManagementWorkspace() {
       setIssueSlipNo("")
       setIssueReason("")
     } catch (err: any) {
-      toast({ title: "Save failed", description: err?.message, variant: "destructive" })
+      reportStockWriteError(err, "Save failed")
     } finally {
       setSavingIssue(false)
     }
@@ -815,7 +843,7 @@ export function StockManagementWorkspace() {
       toast({ title: "Opening Snapshot Saved", description: `${ing.name} = ${qty} ${unit} on ${openDate}` })
       await loadAll(true)
     } catch (err: any) {
-      toast({ title: "Failed to save opening stock", description: err?.message, variant: "destructive" })
+      reportStockWriteError(err, "Failed to save opening stock")
     } finally {
       setSavingOpen(false)
     }
@@ -852,7 +880,7 @@ export function StockManagementWorkspace() {
       })
       await loadAll(true)
     } catch (err: any) {
-      toast({ title: "Carry forward failed", description: err?.message, variant: "destructive" })
+      reportStockWriteError(err, "Carry forward failed")
     } finally {
       setCarryingForward(false)
     }
@@ -920,7 +948,7 @@ export function StockManagementWorkspace() {
         description: `Added ${count} issue/consumption lines for ${dispatchDate}.`,
       })
     } catch (err: any) {
-      toast({ title: "Import failed", description: err?.message, variant: "destructive" })
+      reportStockWriteError(err, "Import failed")
     } finally {
       setImportingDispatch(false)
     }
@@ -1535,7 +1563,7 @@ export function StockManagementWorkspace() {
 
       {/* ─── Main 6-Tab Stock Console ─────────────────────────────────────── */}
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)}>
-        <TabsList className="grid w-full grid-cols-2 md:grid-cols-6 h-auto p-1 bg-slate-100">
+        <TabsList className="grid w-full grid-cols-2 md:grid-cols-7 h-auto p-1 bg-slate-100">
           <TabsTrigger value="ledger" className="gap-1.5 py-2 text-xs">
             <IndianRupee className="h-3.5 w-3.5" />
             Closing Stock ({filteredLedgerRows.length})
@@ -1559,6 +1587,15 @@ export function StockManagementWorkspace() {
           <TabsTrigger value="variance" className="gap-1.5 py-2 text-xs">
             <Truck className="h-3.5 w-3.5" />
             Dispatch Variance
+          </TabsTrigger>
+          <TabsTrigger value="review" className="gap-1.5 py-2 text-xs">
+            <ShieldAlert className="h-3.5 w-3.5" />
+            Changes to review
+            {reviewSummary && reviewSummary.pendingReview + reviewSummary.pendingRequests > 0 && (
+              <Badge className="ml-1 h-4 px-1.5 text-[10px] bg-amber-500 hover:bg-amber-500">
+                {reviewSummary.pendingReview + reviewSummary.pendingRequests}
+              </Badge>
+            )}
           </TabsTrigger>
         </TabsList>
 
@@ -2441,9 +2478,9 @@ export function StockManagementWorkspace() {
                               if (!allowed(can.deletePurchase, "delete purchases")) return
                               try {
                                 await stockService.deletePurchase(p.id)
-                                await loadAll(true)
+                                await reloadAfterChange()
                               } catch (err: any) {
-                                toast({ title: "Delete failed", description: err?.message, variant: "destructive" })
+                                reportStockWriteError(err, "Delete failed")
                               }
                             }}
                           >
@@ -2947,9 +2984,16 @@ export function StockManagementWorkspace() {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-rose-600"
+                            disabled={!can.deleteIssue}
+                            title={can.deleteIssue ? "Delete issue" : "Your role cannot delete issues"}
                             onClick={async () => {
-                              await stockService.deleteIssue(iss.id)
-                              await loadAll(true)
+                              if (!allowed(can.deleteIssue, "delete issues")) return
+                              try {
+                                await stockService.deleteIssue(iss.id)
+                                await reloadAfterChange()
+                              } catch (err: any) {
+                                reportStockWriteError(err, "Delete failed")
+                              }
                             }}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -3116,9 +3160,16 @@ export function StockManagementWorkspace() {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-rose-600"
+                            disabled={!can.editOpening}
+                            title={can.editOpening ? "Delete opening entry" : "Your role cannot change opening stock"}
                             onClick={async () => {
-                              await stockService.deleteOpeningSnapshot(s.id)
-                              await loadAll(true)
+                              if (!allowed(can.editOpening, "change opening stock")) return
+                              try {
+                                await stockService.deleteOpeningSnapshot(s.id)
+                                await reloadAfterChange()
+                              } catch (err: any) {
+                                reportStockWriteError(err, "Delete failed")
+                              }
                             }}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -3131,6 +3182,16 @@ export function StockManagementWorkspace() {
               </Table>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        <TabsContent value="review" className="mt-4 space-y-4">
+          {activeTab === "review" && (
+            <StockChangeReview
+              isApprover={Boolean(reviewSummary?.isApprover)}
+              onChanged={() => loadAll(true)}
+              onCountsChanged={loadReviewSummary}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="variance" className="mt-4 space-y-4">
@@ -3188,111 +3249,34 @@ export function StockManagementWorkspace() {
         </DialogContent>
       </Dialog>
 
-      {/* ─── Item Movement Audit Modal ──────────────────────────────────────── */}
-      <Dialog open={!!historyRow} onOpenChange={(o) => !o && setHistoryRow(null)}>
-        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-base">
-              <FileSpreadsheet className="h-4 w-4 text-indigo-600" />
-              {historyRow?.ingredientName}
-            </DialogTitle>
-            <DialogDescription className="text-xs">
-              Period {fromDate} to {toDate} · Unit: {historyRow?.unit} · Rate: ₹{fmtInr(historyRow?.rate || 0)}
-              {historyRow?.storeAliases.length ? ` · Store: ${historyRow.storeAliases.join(", ")}` : ""}
-              {historyRow?.oldSqlAliases.length ? ` · Old SQL: ${historyRow.oldSqlAliases.join(", ")}` : ""}
-            </DialogDescription>
-          </DialogHeader>
-          {historyRow && (
-            <div className="space-y-4 overflow-auto flex-1 py-2">
-              <div className="grid grid-cols-4 gap-2 text-center">
-                <div className="border rounded p-2">
-                  <div className="text-[10px] text-slate-500">Opening</div>
-                  <div className="font-bold text-sm">{fmtQty(historyRow.openingQty)}</div>
-                  <div className="text-[10px] text-slate-500">₹{fmtInr(historyRow.openingAmount)}</div>
-                </div>
-                <div className="border rounded p-2 bg-emerald-50/50">
-                  <div className="text-[10px] text-emerald-700">Purchase (+)</div>
-                  <div className="font-bold text-sm text-emerald-800">{fmtQty(historyRow.purchaseQty)}</div>
-                  <div className="text-[10px] text-emerald-700">₹{fmtInr(historyRow.purchaseAmount)}</div>
-                </div>
-                <div className="border rounded p-2 bg-rose-50/50">
-                  <div className="text-[10px] text-rose-700">Consumption / Issues (-)</div>
-                  <div className="font-bold text-sm text-rose-800">{fmtQty(historyRow.totalConsumptionQty)}</div>
-                  <div className="text-[10px] text-rose-700">₹{fmtInr(historyRow.totalConsumptionAmount)}</div>
-                </div>
-                <div className="border rounded p-2 bg-indigo-50/50">
-                  <div className="text-[10px] text-indigo-700">Closing</div>
-                  <div className="font-bold text-sm text-indigo-900">{fmtQty(historyRow.closingQty)}</div>
-                  <div className="text-[10px] text-indigo-700">₹{fmtInr(historyRow.closingAmount)}</div>
-                </div>
-              </div>
+      {/* ─── Item trail: opening → purchases → issues by source → closing (ENG-0022) ─── */}
+      {historyRow && (
+        <StockItemTrailDialog
+          open={!!historyRow}
+          onOpenChange={(o) => !o && setHistoryRow(null)}
+          ingredientId={historyRow.ingredientId}
+          ingredientName={historyRow.ingredientName}
+          unit={historyRow.unit}
+          fromDate={fromDate}
+          toDate={toDate}
+          ledgerClosingQty={historyRow.closingQty}
+          snapshots={dataset.snapshots}
+          purchases={dataset.purchases}
+          consumptions={dataset.consumptions}
+          issues={dataset.issues}
+          can={{
+            editOpening: can.editOpening,
+            editPurchase: can.editPurchase,
+            deletePurchase: can.deletePurchase,
+            editIssue: can.editIssue,
+            deleteIssue: can.deleteIssue,
+          }}
+          isApprover={Boolean(reviewSummary?.isApprover)}
+          onChanged={reloadAfterChange}
+        />
+      )}
 
-              <div className="border rounded-md overflow-hidden">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="text-xs">Date</TableHead>
-                      <TableHead className="text-xs">Type</TableHead>
-                      <TableHead className="text-xs text-right">Qty</TableHead>
-                      <TableHead className="text-xs text-right">Amount (₹)</TableHead>
-                      <TableHead className="text-xs">Details</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody className={dateSyncing || isSearchingLedger ? "opacity-60 transition-opacity duration-150" : "transition-opacity duration-150"}>
-                    {[
-                      ...dataset.purchases
-                        .filter((p) => p.ingredientId === historyRow.ingredientId && p.date >= fromDate && p.date <= toDate)
-                        .map((p) => ({
-                          id: p.id,
-                          date: p.date,
-                          type: "PURCHASE (+)",
-                          qty: `+${fmtQty(p.qty)} ${p.unit}`,
-                          amt: p.amount,
-                          details: `${p.supplierName || ""} ${p.invoiceNo ? `Bill: ${p.invoiceNo}` : ""} ${p.notes || ""}`.trim(),
-                        })),
-                      ...dataset.consumptions
-                        .filter((c) => c.ingredientId === historyRow.ingredientId && c.date >= fromDate && c.date <= toDate)
-                        .map((c) => ({
-                          id: c.id,
-                          date: c.date,
-                          type: `CONSUMPTION (${c.source})`,
-                          qty: `-${fmtQty(c.qty)} ${c.unit}`,
-                          amt: c.amount,
-                          details: c.notes || c.aliasUsed || "Manual entry",
-                        })),
-                      ...dataset.issues
-                        .filter((i) => i.ingredientId === historyRow.ingredientId && i.date >= fromDate && i.date <= toDate)
-                        .map((i) => ({
-                          id: i.id,
-                          date: i.date,
-                          type: `ISSUE (${i.issueCategory})`,
-                          qty: `-${fmtQty(i.qty)} ${i.unit}`,
-                          amt: i.amount,
-                          details: `To: ${i.issuedTo} · ${i.reason}`,
-                        })),
-                    ]
-                      .sort((a, b) => a.date.localeCompare(b.date))
-                      .map((mv) => (
-                        <TableRow key={mv.id}>
-                          <TableCell className="text-xs">{mv.date}</TableCell>
-                          <TableCell className="text-xs font-medium">{mv.type}</TableCell>
-                          <TableCell className="text-xs text-right">{mv.qty}</TableCell>
-                          <TableCell className="text-xs text-right">₹{fmtInr(mv.amt)}</TableCell>
-                          <TableCell className="text-xs text-slate-600">{mv.details || "—"}</TableCell>
-                        </TableRow>
-                      ))}
-                  </TableBody>
-                </Table>
-              </div>
-            </div>
-          )}
-          <DialogFooter className="border-t pt-3">
-            <Button variant="outline" size="sm" onClick={() => setHistoryRow(null)}>
-              Close
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <StockReasonPromptHost />
 
       {/* ─── Add New Issue Department / Client Company Dialog ─────────────────── */}
       <Dialog open={addDeptOpen} onOpenChange={setAddDeptOpen}>

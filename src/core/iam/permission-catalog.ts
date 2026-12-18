@@ -45,6 +45,12 @@ export const SYSTEM_PERMISSION_SETS: Record<string, { name: string; description:
       "stock.department:manage",
     ],
   },
+  stock_approver: {
+    name: "Stock: Change Approver",
+    description:
+      "Approves changes to stock entries older than yesterday and reviews the stock change log. Holders get an email for every back-dated change.",
+    permissions: ["stock.change:approve", "stock.ledger:view"],
+  },
 };
 
 /**
@@ -53,7 +59,7 @@ export const SYSTEM_PERMISSION_SETS: Record<string, { name: string; description:
  * are held by most vendor staff and must not carry stock costs or edit rights.
  */
 export const SYSTEM_ROLE_PERMISSION_SETS: Record<string, string[]> = {
-  vendor_owner: ["stock_controller"],
+  vendor_owner: ["stock_controller", "stock_approver"],
   vendor_procurement_accounts: ["stock_controller"],
   vendor_stock_controller: ["stock_controller"],
   vendor_store_keeper: ["stock_store_keeper"],
@@ -67,7 +73,7 @@ export const SYSTEM_ROLE_PERMISSION_SETS: Record<string, string[]> = {
 export const PERMISSION_ROUTES: ReadonlyArray<{ route: string; anyOf: readonly string[] }> = [
   {
     route: "/admin/stock-management",
-    anyOf: ["stock.ledger:view", "stock.purchase:view", "stock.issue:view", "stock.opening:view"],
+    anyOf: ["stock.ledger:view", "stock.purchase:view", "stock.issue:view", "stock.opening:view", "stock.change:approve"],
   },
   {
     route: "/admin/inhouse-devops-pm",

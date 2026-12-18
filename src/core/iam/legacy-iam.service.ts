@@ -87,7 +87,7 @@ export interface LegacyCallerContext {
   permissions?: ReadonlySet<string>;
 }
 
-const SUPER_ADMIN_EMAIL = "it-team@cookhouse.in";
+export const SUPER_ADMIN_EMAIL = "it-team@cookhouse.in";
 
 /** Super admins can do everything; everyone else needs the permission explicitly. */
 export function callerCan(caller: LegacyCallerContext, permissionKey: string): boolean {

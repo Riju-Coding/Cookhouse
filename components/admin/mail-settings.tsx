@@ -107,6 +107,9 @@ const PURPOSE_LABELS: Record<string, string> = {
   test: "Test",
   menu_delivery: "Menu delivery",
   notification: "Notification",
+  stock_change_alert: "Stock change alert",
+  stock_change_request: "Stock approval request",
+  stock_change_decision: "Stock request decision",
 }
 
 function readCsrfCookie(): string {
