@@ -17,6 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { CheckCircle2, AlertCircle, Upload, Loader2, FileSpreadsheet, Search, Layers, Download } from "lucide-react"
 import { toast } from "@/hooks/use-toast"
+import { isStockChangePending, type StockWriteOpts } from "@/lib/stock-change-client"
 import {
   inspectStockWorkbookSheets,
   parseMasterWorkbookAll,
@@ -305,6 +306,17 @@ export function StockImportDialog({
     }
 
     setSaving(true)
+    // One reason (asked once, if old dates need it) covers every part of the import.
+    const importOpts: StockWriteOpts = { source: "import" }
+    const sentForApproval: string[] = []
+    const held = async (write: () => Promise<unknown>) => {
+      try {
+        await write()
+      } catch (err) {
+        if (!isStockChangePending(err)) throw err
+        sentForApproval.push(err.request.requestNo)
+      }
+    }
     try {
       const targetDate = entryDate || defaultDate
       const openingToSave = mode === "workbook" ? validRows.filter((r) => r.bucket === "opening") : mode === "opening" ? validRows : []
@@ -322,7 +334,8 @@ export function StockImportDialog({
           : []
 
       if (openingToSave.length > 0) {
-        await stockService.upsertOpeningSnapshots(
+        await held(() =>
+          stockService.upsertOpeningSnapshots(
           openingToSave.map((r) => {
             const rate = Number(r.rawRate) || 0
             return {
@@ -337,12 +350,13 @@ export function StockImportDialog({
               notes: r.rawNotesOrSlip || `Imported from ${r.sheetName || sheetName || "Excel"}`,
               createdBy: userEmail || "stock-manager",
             }
-          })
+          }), importOpts)
         )
       }
 
       if (purchToSave.length > 0) {
-        await stockService.addPurchasesBatch(
+        await held(() =>
+          stockService.addPurchasesBatch(
           purchToSave.map((r) => {
             const rate = Number(r.rawRate) || 0
             const amount = r.rawAmount && r.rawAmount > 0 ? roundAmt(r.rawAmount) : roundAmt(r.convertedQty * rate)
@@ -363,7 +377,7 @@ export function StockImportDialog({
               notes: r.conversionNote || "",
               createdBy: userEmail || "stock-manager",
             }
-          })
+          }), importOpts)
         )
       }
 
@@ -380,7 +394,8 @@ export function StockImportDialog({
             ? companyBuildings.find((b) => b.id === defaultBuildingId) || null
             : null
 
-        await stockService.addIssuesBatch(
+        await held(() =>
+          stockService.addIssuesBatch(
           issuesToSave.map((r) => {
             const rate = Number(r.rawRate) || 0
             const amount = r.rawAmount && r.rawAmount > 0 ? roundAmt(r.rawAmount) : roundAmt(r.convertedQty * rate)
@@ -540,10 +555,20 @@ export function StockImportDialog({
               aliasUsed: r.rawName !== r.matchedIngredientName ? r.rawName : undefined,
               createdBy: userEmail || "stock-manager",
             }
-          })
+          }), importOpts)
         )
       }
 
+      if (sentForApproval.length) {
+        toast({
+          title: `Sent for approval: ${sentForApproval.join(", ")}`,
+          description:
+            "Part or all of this import has entries older than yesterday. They are saved once an approver approves; you will get an email.",
+        })
+        await onImported()
+        onOpenChange(false)
+        return
+      }
       toast({
         title: "Import Saved Successfully",
         description:

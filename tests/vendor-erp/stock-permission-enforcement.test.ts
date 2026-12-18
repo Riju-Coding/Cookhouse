@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resetEnvCacheForTest } from "@/src/core/config/env";
+import { setStockClockForTest } from "@/src/modules/vendor-erp/stock-change-audit.service";
 import { closeDbPools, resetTestDatabase } from "@/src/core/db/pool";
 import { runMigrations } from "@/src/core/db/migrator";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
@@ -71,6 +72,8 @@ describe("Stock permission enforcement (pre-launch)", () => {
   let vendorId: string;
 
   beforeAll(async () => {
+    // Fixed test dates: pin "today" so they stay inside the open (no approval needed) window.
+    setStockClockForTest("2026-12-17");
     (process.env as Record<string, string | undefined>).NODE_ENV = "test";
     process.env.INHOUSE_DB_ENGINE = "pglite";
     resetEnvCacheForTest();
@@ -88,6 +91,7 @@ describe("Stock permission enforcement (pre-launch)", () => {
   });
 
   afterAll(async () => {
+    setStockClockForTest(null);
     await closeDbPools();
   });
 
@@ -125,10 +129,10 @@ describe("Stock permission enforcement (pre-launch)", () => {
         { effectiveDate: "2026-12-17", ingredientId: "ing_perm_1", openingQty: 5, unit: "Kg", rate: 90 },
       ])
     ).resolves.toMatchObject({ count: 1 });
-    await expect(deleteLegacyPurchase(controller, "pur_perm_1")).resolves.toBeUndefined();
+    await expect(deleteLegacyPurchase(controller, "pur_perm_1")).resolves.toMatchObject({ applied: true });
 
     const superAdmin: LegacyCallerContext = { ...kitchenStaff, isSuperAdmin: true, userType: "super_admin" };
-    await expect(deleteLegacyIssue(superAdmin, "iss_perm_1")).resolves.toBeUndefined();
+    await expect(deleteLegacyIssue(superAdmin, "iss_perm_1")).resolves.toMatchObject({ applied: true });
   });
 
   it("system roles map to the right permission sets; broad vendor roles carry no stock access", async () => {

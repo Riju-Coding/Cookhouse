@@ -14,7 +14,9 @@ import {
   getLegacyStockWorkspaceDataset,
   updateLegacyConsumption,
   updateLegacyIssue,
+  updateLegacyOpeningSnapshot,
   updateLegacyPurchase,
+  type StockWriteOptions,
   updateLegacyStockDepartment,
   upsertLegacyOpeningSnapshots,
 } from "@/src/modules/vendor-erp/legacy-erp-stock.service";
@@ -28,35 +30,44 @@ export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ caller }
   return NextResponse.json({ dataset });
 });
 
+/** Reason and source sent with a write: the reason is needed to change entries dated before today. */
+function writeOptions(body: any): StockWriteOptions {
+  return {
+    reason: typeof body?.reason === "string" ? body.reason : null,
+    source: body?.source === "import" ? "import" : "screen",
+  };
+}
+
 export const POST = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
   if (!caller) throw new UnauthorizedError("Authentication required");
   const body = await req.json();
   const kind = String(body?.kind || "");
+  const options = writeOptions(body);
 
   switch (kind) {
     case "snapshots": {
       const entries = Array.isArray(body?.entries) ? body.entries : [];
-      const res = await upsertLegacyOpeningSnapshots(caller, entries);
+      const res = await upsertLegacyOpeningSnapshots(caller, entries, options);
       await invalidateStockCache();
-      return NextResponse.json({ ok: true, ...res });
+      return NextResponse.json({ ok: true, ...res }, { status: res.applied ? 200 : 202 });
     }
     case "purchases": {
       const entries = Array.isArray(body?.entries) ? body.entries : body?.entry ? [body.entry] : [];
-      const res = await addLegacyPurchasesBatch(caller, entries);
+      const res = await addLegacyPurchasesBatch(caller, entries, options);
       await invalidateStockCache();
-      return NextResponse.json({ ok: true, ...res }, { status: 201 });
+      return NextResponse.json({ ok: true, ...res }, { status: res.applied ? 201 : 202 });
     }
     case "consumptions": {
       const entries = Array.isArray(body?.entries) ? body.entries : body?.entry ? [body.entry] : [];
-      const res = await addLegacyConsumptionsBatch(caller, entries);
+      const res = await addLegacyConsumptionsBatch(caller, entries, options);
       await invalidateStockCache();
-      return NextResponse.json({ ok: true, ...res }, { status: 201 });
+      return NextResponse.json({ ok: true, ...res }, { status: res.applied ? 201 : 202 });
     }
     case "issues": {
       const entries = Array.isArray(body?.entries) ? body.entries : body?.entry ? [body.entry] : [];
-      const res = await addLegacyIssuesBatch(caller, entries);
+      const res = await addLegacyIssuesBatch(caller, entries, options);
       await invalidateStockCache();
-      return NextResponse.json({ ok: true, ...res }, { status: 201 });
+      return NextResponse.json({ ok: true, ...res }, { status: res.applied ? 201 : 202 });
     }
     case "department": {
       const item = await createLegacyStockDepartment(caller, body?.entry || {});
@@ -75,16 +86,21 @@ export const PATCH = withLegacyIamHandler({ requireAuth: true }, async ({ req, c
   const id = String(body?.id || "");
   const data = (body?.data && typeof body.data === "object" ? body.data : {}) as Record<string, any>;
   if (!id) throw new ValidationError("id is required");
+  const options = writeOptions(body);
 
+  let result: Record<string, unknown> = { applied: true };
   switch (kind) {
+    case "opening":
+      result = { ...(await updateLegacyOpeningSnapshot(caller, id, data, options)) };
+      break;
     case "purchase":
-      await updateLegacyPurchase(caller, id, data);
+      result = { ...(await updateLegacyPurchase(caller, id, data, options)) };
       break;
     case "consumption":
-      await updateLegacyConsumption(caller, id, data);
+      result = { ...(await updateLegacyConsumption(caller, id, data, options)) };
       break;
     case "issue":
-      await updateLegacyIssue(caller, id, data);
+      result = { ...(await updateLegacyIssue(caller, id, data, options)) };
       break;
     case "department":
       await updateLegacyStockDepartment(caller, id, data);
@@ -93,7 +109,7 @@ export const PATCH = withLegacyIamHandler({ requireAuth: true }, async ({ req, c
       throw new ValidationError(`Unsupported stock PATCH kind: ${kind}`);
   }
   await invalidateStockCache();
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, ...result }, { status: result.applied === false ? 202 : 200 });
 });
 
 export const DELETE = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
@@ -101,19 +117,24 @@ export const DELETE = withLegacyIamHandler({ requireAuth: true }, async ({ req, 
   const kind = req.nextUrl.searchParams.get("kind") || "";
   const id = req.nextUrl.searchParams.get("id") || "";
   if (!id) throw new ValidationError("id is required");
+  // The reason travels in a JSON body (kept out of URLs and access logs).
+  const body = await req.json().catch(() => ({}));
+  const options = writeOptions(body);
 
+  let result: Record<string, unknown> = { applied: true };
   switch (kind) {
     case "snapshot":
-      await deleteLegacyOpeningSnapshot(caller, id);
+    case "opening":
+      result = { ...(await deleteLegacyOpeningSnapshot(caller, id, options)) };
       break;
     case "purchase":
-      await deleteLegacyPurchase(caller, id);
+      result = { ...(await deleteLegacyPurchase(caller, id, options)) };
       break;
     case "consumption":
-      await deleteLegacyConsumption(caller, id);
+      result = { ...(await deleteLegacyConsumption(caller, id, options)) };
       break;
     case "issue":
-      await deleteLegacyIssue(caller, id);
+      result = { ...(await deleteLegacyIssue(caller, id, options)) };
       break;
     case "department":
       await deleteLegacyStockDepartment(caller, id);
@@ -122,5 +143,5 @@ export const DELETE = withLegacyIamHandler({ requireAuth: true }, async ({ req, 
       throw new ValidationError(`Unsupported stock DELETE kind: ${kind}`);
   }
   await invalidateStockCache();
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, ...result }, { status: result.applied === false ? 202 : 200 });
 });

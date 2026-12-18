@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resetEnvCacheForTest } from "@/src/core/config/env";
+import { setStockClockForTest } from "@/src/modules/vendor-erp/stock-change-audit.service";
 import { closeDbPools, resetTestDatabase } from "@/src/core/db/pool";
 import { runMigrations } from "@/src/core/db/migrator";
 import { withSystemTx } from "@/src/core/db/tenant-tx";
@@ -71,6 +72,8 @@ const employeeCaller: LegacyCallerContext = {
 
 describe("Phase 2 — Legacy ERP Catalog, 3-Way Linkup, Recipes & Stock Bridge", () => {
   beforeAll(async () => {
+    // Fixed test dates: pin "today" so they stay inside the open (no approval needed) window.
+    setStockClockForTest("2026-12-01");
     (process.env as Record<string, string | undefined>).NODE_ENV = "test";
     process.env.INHOUSE_DB_ENGINE = "pglite";
     resetEnvCacheForTest();
@@ -100,6 +103,7 @@ describe("Phase 2 — Legacy ERP Catalog, 3-Way Linkup, Recipes & Stock Bridge",
   });
 
   afterAll(async () => {
+    setStockClockForTest(null);
     await closeDbPools();
   });
 

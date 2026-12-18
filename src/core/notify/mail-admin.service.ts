@@ -121,6 +121,22 @@ export async function saveMailServer(ctx: TenantContext, raw: SaveMailServerInpu
   const passwordEnc = input.password === undefined ? undefined : input.password === "" ? null : encryptSecret(input.password);
 
   return withSystemTx(async (tx) => {
+    // A password without a username is never used (no login happens), and Gmail then
+    // answers "530 Authentication Required". Catch it here instead.
+    const keepsSavedPassword =
+      passwordEnc === undefined && input.id
+        ? Boolean(
+            (await tx.query<{ has: boolean }>(
+              "SELECT password_enc IS NOT NULL AS has FROM core_platform.mail_servers WHERE id = $1",
+              [input.id]
+            )).rows[0]?.has
+          )
+        : false;
+    if (!username && (passwordEnc || keepsSavedPassword)) {
+      throw new ValidationError(
+        "Add the username: the login for the mail server, usually the full email address (e.g. it-team@cookhouse.in)."
+      );
+    }
     const sameName = await tx.query<{ id: string }>(
       "SELECT id FROM core_platform.mail_servers WHERE lower(name) = lower($1)",
       [input.name]

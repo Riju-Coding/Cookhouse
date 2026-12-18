@@ -9,6 +9,10 @@ import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import { uuidv7 } from "@/src/core/security/crypto";
 import { assertCallerCan, type LegacyCallerContext } from "@/src/core/iam/legacy-iam.service";
+import { newEntryIds, toIsoDate, toNum, type StockEntryKind } from "./stock-entry-sql";
+import { runStockWrite, type StockWriteOptions, type StockWriteResult } from "./stock-change-audit.service";
+
+export type { StockWriteOptions, StockWriteResult } from "./stock-change-audit.service";
 
 // Same as withSystemTx, but clears the read cache for catalog/ingredient/recipe lists the transaction wrote to, after it commits.
 const withSystemTx = createTrackedSystemTx("phase2");
@@ -59,25 +63,6 @@ function assertErpWriteAccess(caller: LegacyCallerContext): void {
     return;
   }
   throw new ForbiddenError("Vendor or Super Admin permissions are required to modify ERP / Stock data.");
-}
-
-function toIsoDate(val: unknown, fallback = "2026-12-01"): string {
-  if (typeof val === "string") {
-    const m = val.trim().match(/^(\d{4}-\d{2}-\d{2})/);
-    if (m) return m[1];
-    const parsed = new Date(val);
-    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);
-  }
-  if (val instanceof Date && !Number.isNaN(val.getTime())) return val.toISOString().slice(0, 10);
-  if (typeof (val as { seconds?: number })?.seconds === "number") {
-    return new Date((val as { seconds: number }).seconds * 1000).toISOString().slice(0, 10);
-  }
-  return fallback;
-}
-
-function toNum(val: unknown, fallback = 0): number {
-  const n = Number(val);
-  return Number.isFinite(n) ? n : fallback;
 }
 
 function mapDateStr(val: unknown): string {
@@ -619,399 +604,132 @@ export async function deleteLegacyStockDepartment(caller: LegacyCallerContext, i
   });
 }
 
-// ─── Stock Opening Snapshots ────────────────────────────────────────────────
+// ─── Stock entries: opening snapshots, purchases, consumptions, issues ──────
+// Every write goes through runStockWrite (stock-change-audit.service): the back-date approval
+// rule, the reason check and the change log apply to all of them.
+
+/** Adds a batch of entries (an id that already exists is overwritten). */
+async function addStockEntries(
+  caller: LegacyCallerContext,
+  kind: StockEntryKind,
+  entries: Array<Record<string, any>>,
+  options: StockWriteOptions
+): Promise<StockWriteResult> {
+  if (!entries.length) return { applied: true, count: 0, ids: [], flaggedForReview: 0 };
+  const ids = newEntryIds(kind, entries);
+  return runStockWrite(caller, [{ op: "add", kind, entries, ids }], options);
+}
 
 export async function upsertLegacyOpeningSnapshots(
   caller: LegacyCallerContext,
-  entries: Array<Record<string, any>>
-): Promise<{ count: number; ids: string[] }> {
+  entries: Array<Record<string, any>>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.opening:edit");
-  await ensureCoreDbReady();
-  if (!entries.length) return { count: 0, ids: [] };
-  const ids = entries.map((e) => `${toIsoDate(e.effectiveDate)}__${String(e.ingredientId || "")}`);
-
-  await withSystemTx(async (client) => {
-    await client.query(
-      `INSERT INTO erp_supply.legacy_stock_opening_snapshots (
-         legacy_fs_id, effective_date, ingredient_id, ingredient_name, opening_qty, unit, rate, opening_amount, payload, updated_at
-       )
-       SELECT * FROM UNNEST(
-         $1::text[], $2::date[], $3::text[], $4::text[], $5::numeric[], $6::text[], $7::numeric[], $8::numeric[], $9::jsonb[], $10::timestamptz[]
-       )
-       ON CONFLICT (legacy_fs_id) DO UPDATE SET
-         effective_date = EXCLUDED.effective_date,
-         ingredient_id = EXCLUDED.ingredient_id,
-         ingredient_name = EXCLUDED.ingredient_name,
-         opening_qty = EXCLUDED.opening_qty,
-         unit = EXCLUDED.unit,
-         rate = EXCLUDED.rate,
-         opening_amount = EXCLUDED.opening_amount,
-         payload = EXCLUDED.payload,
-         updated_at = now()`,
-      [
-        ids,
-        entries.map((e) => toIsoDate(e.effectiveDate)),
-        entries.map((e) => String(e.ingredientId || "")),
-        entries.map((e) => String(e.ingredientName || "")),
-        entries.map((e) => toNum(e.openingQty, 0)),
-        entries.map((e) => String(e.unit || "Kg")),
-        entries.map((e) => toNum(e.rate, 0)),
-        entries.map((e) => toNum(e.openingAmount, 0)),
-        entries.map((e) => JSON.stringify(e)),
-        entries.map(() => new Date().toISOString()),
-      ]
-    );
-  });
-  return { count: entries.length, ids };
+  return addStockEntries(caller, "opening", entries, options);
 }
 
-export async function deleteLegacyOpeningSnapshot(caller: LegacyCallerContext, id: string): Promise<void> {
+export async function updateLegacyOpeningSnapshot(
+  caller: LegacyCallerContext,
+  id: string,
+  data: Record<string, any>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.opening:edit");
-  await ensureCoreDbReady();
-  await withSystemTx(async (client) => {
-    await client.query(`DELETE FROM erp_supply.legacy_stock_opening_snapshots WHERE legacy_fs_id = $1`, [id]);
-  });
+  return runStockWrite(caller, [{ op: "update", kind: "opening", id, data }], options);
 }
 
-// ─── Stock Purchases ────────────────────────────────────────────────────────
+export async function deleteLegacyOpeningSnapshot(
+  caller: LegacyCallerContext,
+  id: string,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
+  assertCallerCan(caller, "stock.opening:edit");
+  return runStockWrite(caller, [{ op: "delete", kind: "opening", id }], options);
+}
 
 export async function addLegacyPurchasesBatch(
   caller: LegacyCallerContext,
-  entries: Array<Record<string, any>>
-): Promise<{ count: number; ids: string[] }> {
+  entries: Array<Record<string, any>>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.purchase:create");
-  await ensureCoreDbReady();
-  if (!entries.length) return { count: 0, ids: [] };
-  const ids = entries.map((e) =>
-    typeof e.id === "string" && e.id.trim() ? e.id.trim() : uuidv7().replace(/-/g, "").slice(0, 20)
-  );
-
-  await withSystemTx(async (client) => {
-    await client.query(
-      `INSERT INTO erp_supply.legacy_stock_purchases (
-         legacy_fs_id, tx_date, ingredient_id, ingredient_name, qty, unit, rate, amount,
-         supplier_id, supplier_name, invoice_no, payload
-       )
-       SELECT * FROM UNNEST(
-         $1::text[], $2::date[], $3::text[], $4::text[], $5::numeric[], $6::text[], $7::numeric[], $8::numeric[],
-         $9::text[], $10::text[], $11::text[], $12::jsonb[]
-       )
-       ON CONFLICT (legacy_fs_id) DO UPDATE SET
-         tx_date = EXCLUDED.tx_date,
-         ingredient_id = EXCLUDED.ingredient_id,
-         ingredient_name = EXCLUDED.ingredient_name,
-         qty = EXCLUDED.qty,
-         unit = EXCLUDED.unit,
-         rate = EXCLUDED.rate,
-         amount = EXCLUDED.amount,
-         supplier_id = EXCLUDED.supplier_id,
-         supplier_name = EXCLUDED.supplier_name,
-         invoice_no = EXCLUDED.invoice_no,
-         payload = EXCLUDED.payload,
-         updated_at = now()`,
-      [
-        ids,
-        entries.map((e) => toIsoDate(e.date)),
-        entries.map((e) => String(e.ingredientId || "")),
-        entries.map((e) => String(e.ingredientName || "")),
-        entries.map((e) => toNum(e.qty, 0)),
-        entries.map((e) => String(e.unit || "Kg")),
-        entries.map((e) => toNum(e.rate, 0)),
-        entries.map((e) => toNum(e.amount, 0)),
-        entries.map((e) => (e.supplierId ? String(e.supplierId) : null)),
-        entries.map((e) => (e.supplierName ? String(e.supplierName) : null)),
-        entries.map((e) => (e.invoiceNo ? String(e.invoiceNo) : null)),
-        entries.map((e) => JSON.stringify(e)),
-      ]
-    );
-  });
-  return { count: entries.length, ids };
+  return addStockEntries(caller, "purchase", entries, options);
 }
 
 export async function updateLegacyPurchase(
   caller: LegacyCallerContext,
   id: string,
-  data: Record<string, any>
-): Promise<void> {
+  data: Record<string, any>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.purchase:edit");
-  await ensureCoreDbReady();
-  const patch = { ...data };
-  delete patch.id;
-  await withSystemTx(async (client) => {
-    const res = await client.query(
-      `UPDATE erp_supply.legacy_stock_purchases
-       SET tx_date = COALESCE($2::date, tx_date),
-           ingredient_id = COALESCE($3, ingredient_id),
-           ingredient_name = COALESCE($4, ingredient_name),
-           qty = COALESCE($5::numeric, qty),
-           unit = COALESCE($6, unit),
-           rate = COALESCE($7::numeric, rate),
-           amount = COALESCE($8::numeric, amount),
-           supplier_id = COALESCE($9, supplier_id),
-           supplier_name = COALESCE($10, supplier_name),
-           invoice_no = COALESCE($11, invoice_no),
-           payload = payload || $12::jsonb,
-           updated_at = now()
-       WHERE legacy_fs_id = $1`,
-      [
-        id,
-        data.date !== undefined ? toIsoDate(data.date) : null,
-        data.ingredientId !== undefined ? String(data.ingredientId) : null,
-        data.ingredientName !== undefined ? String(data.ingredientName) : null,
-        data.qty !== undefined ? toNum(data.qty, 0) : null,
-        data.unit !== undefined ? String(data.unit) : null,
-        data.rate !== undefined ? toNum(data.rate, 0) : null,
-        data.amount !== undefined ? toNum(data.amount, 0) : null,
-        data.supplierId !== undefined ? String(data.supplierId) : null,
-        data.supplierName !== undefined ? String(data.supplierName) : null,
-        data.invoiceNo !== undefined ? String(data.invoiceNo) : null,
-        JSON.stringify(patch),
-      ]
-    );
-    if (res.rowCount === 0) throw new NotFoundError(`Purchase ${id} not found`);
-  });
+  return runStockWrite(caller, [{ op: "update", kind: "purchase", id, data }], options);
 }
 
-export async function deleteLegacyPurchase(caller: LegacyCallerContext, id: string): Promise<void> {
+export async function deleteLegacyPurchase(
+  caller: LegacyCallerContext,
+  id: string,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.purchase:delete");
-  await ensureCoreDbReady();
-  await withSystemTx(async (client) => {
-    await client.query(`DELETE FROM erp_supply.legacy_stock_purchases WHERE legacy_fs_id = $1`, [id]);
-  });
+  return runStockWrite(caller, [{ op: "delete", kind: "purchase", id }], options);
 }
-
-// ─── Stock Consumptions ─────────────────────────────────────────────────────
 
 export async function addLegacyConsumptionsBatch(
   caller: LegacyCallerContext,
-  entries: Array<Record<string, any>>
-): Promise<{ count: number; ids: string[] }> {
+  entries: Array<Record<string, any>>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.issue:create");
-  await ensureCoreDbReady();
-  if (!entries.length) return { count: 0, ids: [] };
-  const ids = entries.map((e) =>
-    typeof e.id === "string" && e.id.trim() ? e.id.trim() : uuidv7().replace(/-/g, "").slice(0, 20)
-  );
-
-  await withSystemTx(async (client) => {
-    await client.query(
-      `INSERT INTO erp_supply.legacy_stock_consumptions (
-         legacy_fs_id, tx_date, ingredient_id, ingredient_name, qty, unit, rate, amount, source, payload
-       )
-       SELECT * FROM UNNEST(
-         $1::text[], $2::date[], $3::text[], $4::text[], $5::numeric[], $6::text[], $7::numeric[], $8::numeric[], $9::text[], $10::jsonb[]
-       )
-       ON CONFLICT (legacy_fs_id) DO UPDATE SET
-         tx_date = EXCLUDED.tx_date,
-         ingredient_id = EXCLUDED.ingredient_id,
-         ingredient_name = EXCLUDED.ingredient_name,
-         qty = EXCLUDED.qty,
-         unit = EXCLUDED.unit,
-         rate = EXCLUDED.rate,
-         amount = EXCLUDED.amount,
-         source = EXCLUDED.source,
-         payload = EXCLUDED.payload,
-         updated_at = now()`,
-      [
-        ids,
-        entries.map((e) => toIsoDate(e.date)),
-        entries.map((e) => String(e.ingredientId || "")),
-        entries.map((e) => String(e.ingredientName || "")),
-        entries.map((e) => toNum(e.qty, 0)),
-        entries.map((e) => String(e.unit || "Kg")),
-        entries.map((e) => toNum(e.rate, 0)),
-        entries.map((e) => toNum(e.amount, 0)),
-        entries.map((e) => (e.source ? String(e.source) : null)),
-        entries.map((e) => JSON.stringify(e)),
-      ]
-    );
-  });
-  return { count: entries.length, ids };
+  return addStockEntries(caller, "consumption", entries, options);
 }
 
 export async function updateLegacyConsumption(
   caller: LegacyCallerContext,
   id: string,
-  data: Record<string, any>
-): Promise<void> {
+  data: Record<string, any>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.issue:edit");
-  await ensureCoreDbReady();
-  const patch = { ...data };
-  delete patch.id;
-  await withSystemTx(async (client) => {
-    const res = await client.query(
-      `UPDATE erp_supply.legacy_stock_consumptions
-       SET tx_date = COALESCE($2::date, tx_date),
-           ingredient_id = COALESCE($3, ingredient_id),
-           ingredient_name = COALESCE($4, ingredient_name),
-           qty = COALESCE($5::numeric, qty),
-           unit = COALESCE($6, unit),
-           rate = COALESCE($7::numeric, rate),
-           amount = COALESCE($8::numeric, amount),
-           source = COALESCE($9, source),
-           payload = payload || $10::jsonb,
-           updated_at = now()
-       WHERE legacy_fs_id = $1`,
-      [
-        id,
-        data.date !== undefined ? toIsoDate(data.date) : null,
-        data.ingredientId !== undefined ? String(data.ingredientId) : null,
-        data.ingredientName !== undefined ? String(data.ingredientName) : null,
-        data.qty !== undefined ? toNum(data.qty, 0) : null,
-        data.unit !== undefined ? String(data.unit) : null,
-        data.rate !== undefined ? toNum(data.rate, 0) : null,
-        data.amount !== undefined ? toNum(data.amount, 0) : null,
-        data.source !== undefined ? String(data.source) : null,
-        JSON.stringify(patch),
-      ]
-    );
-    if (res.rowCount === 0) throw new NotFoundError(`Consumption ${id} not found`);
-  });
+  return runStockWrite(caller, [{ op: "update", kind: "consumption", id, data }], options);
 }
 
-export async function deleteLegacyConsumption(caller: LegacyCallerContext, id: string): Promise<void> {
+export async function deleteLegacyConsumption(
+  caller: LegacyCallerContext,
+  id: string,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.issue:delete");
-  await ensureCoreDbReady();
-  await withSystemTx(async (client) => {
-    await client.query(`DELETE FROM erp_supply.legacy_stock_consumptions WHERE legacy_fs_id = $1`, [id]);
-  });
+  return runStockWrite(caller, [{ op: "delete", kind: "consumption", id }], options);
 }
-
-// ─── Stock Issues (= Consumption Outflows) ────────────────────────────────────
 
 export async function addLegacyIssuesBatch(
   caller: LegacyCallerContext,
-  entries: Array<Record<string, any>>
-): Promise<{ count: number; ids: string[] }> {
+  entries: Array<Record<string, any>>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.issue:create");
-  await ensureCoreDbReady();
-  if (!entries.length) return { count: 0, ids: [] };
-  const ids = entries.map((e) =>
-    typeof e.id === "string" && e.id.trim() ? e.id.trim() : uuidv7().replace(/-/g, "").slice(0, 20)
-  );
-
-  await withSystemTx(async (client) => {
-    await client.query(
-      `INSERT INTO erp_supply.legacy_stock_issues (
-         legacy_fs_id, tx_date, ingredient_id, ingredient_name, qty, unit, rate, amount,
-         target_type, issue_category, department_id, department_name, service_id, service_name,
-         company_id, company_name, issued_to, slip_no, payload
-       )
-       SELECT * FROM UNNEST(
-         $1::text[], $2::date[], $3::text[], $4::text[], $5::numeric[], $6::text[], $7::numeric[], $8::numeric[],
-         $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::text[],
-         $15::text[], $16::text[], $17::text[], $18::text[], $19::jsonb[]
-       )
-       ON CONFLICT (legacy_fs_id) DO UPDATE SET
-         tx_date = EXCLUDED.tx_date,
-         ingredient_id = EXCLUDED.ingredient_id,
-         ingredient_name = EXCLUDED.ingredient_name,
-         qty = EXCLUDED.qty,
-         unit = EXCLUDED.unit,
-         rate = EXCLUDED.rate,
-         amount = EXCLUDED.amount,
-         target_type = EXCLUDED.target_type,
-         issue_category = EXCLUDED.issue_category,
-         department_id = EXCLUDED.department_id,
-         department_name = EXCLUDED.department_name,
-         service_id = EXCLUDED.service_id,
-         service_name = EXCLUDED.service_name,
-         company_id = EXCLUDED.company_id,
-         company_name = EXCLUDED.company_name,
-         issued_to = EXCLUDED.issued_to,
-         slip_no = EXCLUDED.slip_no,
-         payload = EXCLUDED.payload,
-         updated_at = now()`,
-      [
-        ids,
-        entries.map((e) => toIsoDate(e.date)),
-        entries.map((e) => String(e.ingredientId || "")),
-        entries.map((e) => String(e.ingredientName || "")),
-        entries.map((e) => toNum(e.qty, 0)),
-        entries.map((e) => String(e.unit || "Kg")),
-        entries.map((e) => toNum(e.rate, 0)),
-        entries.map((e) => toNum(e.amount, 0)),
-        entries.map((e) => (e.targetType ? String(e.targetType) : null)),
-        entries.map((e) => (e.issueCategory ? String(e.issueCategory) : null)),
-        entries.map((e) => (e.departmentId ? String(e.departmentId) : null)),
-        entries.map((e) => (e.departmentName ? String(e.departmentName) : null)),
-        entries.map((e) => (e.serviceId ? String(e.serviceId) : null)),
-        entries.map((e) => (e.serviceName ? String(e.serviceName) : null)),
-        entries.map((e) => (e.companyId ? String(e.companyId) : null)),
-        entries.map((e) => (e.companyName ? String(e.companyName) : null)),
-        entries.map((e) => (e.issuedTo ? String(e.issuedTo) : null)),
-        entries.map((e) => (e.slipNo ? String(e.slipNo) : null)),
-        entries.map((e) => JSON.stringify(e)),
-      ]
-    );
-  });
-  return { count: entries.length, ids };
+  return addStockEntries(caller, "issue", entries, options);
 }
 
 export async function updateLegacyIssue(
   caller: LegacyCallerContext,
   id: string,
-  data: Record<string, any>
-): Promise<void> {
+  data: Record<string, any>,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.issue:edit");
-  await ensureCoreDbReady();
-  const patch = { ...data };
-  delete patch.id;
-  await withSystemTx(async (client) => {
-    const res = await client.query(
-      `UPDATE erp_supply.legacy_stock_issues
-       SET tx_date = COALESCE($2::date, tx_date),
-           ingredient_id = COALESCE($3, ingredient_id),
-           ingredient_name = COALESCE($4, ingredient_name),
-           qty = COALESCE($5::numeric, qty),
-           unit = COALESCE($6, unit),
-           rate = COALESCE($7::numeric, rate),
-           amount = COALESCE($8::numeric, amount),
-           target_type = COALESCE($9, target_type),
-           issue_category = COALESCE($10, issue_category),
-           department_id = COALESCE($11, department_id),
-           department_name = COALESCE($12, department_name),
-           service_id = COALESCE($13, service_id),
-           service_name = COALESCE($14, service_name),
-           company_id = COALESCE($15, company_id),
-           company_name = COALESCE($16, company_name),
-           issued_to = COALESCE($17, issued_to),
-           slip_no = COALESCE($18, slip_no),
-           payload = payload || $19::jsonb,
-           updated_at = now()
-       WHERE legacy_fs_id = $1`,
-      [
-        id,
-        data.date !== undefined ? toIsoDate(data.date) : null,
-        data.ingredientId !== undefined ? String(data.ingredientId) : null,
-        data.ingredientName !== undefined ? String(data.ingredientName) : null,
-        data.qty !== undefined ? toNum(data.qty, 0) : null,
-        data.unit !== undefined ? String(data.unit) : null,
-        data.rate !== undefined ? toNum(data.rate, 0) : null,
-        data.amount !== undefined ? toNum(data.amount, 0) : null,
-        data.targetType !== undefined ? String(data.targetType) : null,
-        data.issueCategory !== undefined ? String(data.issueCategory) : null,
-        data.departmentId !== undefined ? String(data.departmentId) : null,
-        data.departmentName !== undefined ? String(data.departmentName) : null,
-        data.serviceId !== undefined ? String(data.serviceId) : null,
-        data.serviceName !== undefined ? String(data.serviceName) : null,
-        data.companyId !== undefined ? String(data.companyId) : null,
-        data.companyName !== undefined ? String(data.companyName) : null,
-        data.issuedTo !== undefined ? String(data.issuedTo) : null,
-        data.slipNo !== undefined ? String(data.slipNo) : null,
-        JSON.stringify(patch),
-      ]
-    );
-    if (res.rowCount === 0) throw new NotFoundError(`Stock issue ${id} not found`);
-  });
+  return runStockWrite(caller, [{ op: "update", kind: "issue", id, data }], options);
 }
 
-export async function deleteLegacyIssue(caller: LegacyCallerContext, id: string): Promise<void> {
+export async function deleteLegacyIssue(
+  caller: LegacyCallerContext,
+  id: string,
+  options: StockWriteOptions = {}
+): Promise<StockWriteResult> {
   assertCallerCan(caller, "stock.issue:delete");
-  await ensureCoreDbReady();
-  await withSystemTx(async (client) => {
-    await client.query(`DELETE FROM erp_supply.legacy_stock_issues WHERE legacy_fs_id = $1`, [id]);
-  });
+  return runStockWrite(caller, [{ op: "delete", kind: "issue", id }], options);
 }
 
 // ─── Full Workspace Dataset Loader (PostgreSQL Native) ─────────────────────

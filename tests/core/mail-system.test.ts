@@ -115,6 +115,8 @@ describe("Mail system: servers from the dashboard, one sender, delivery log", ()
     await expect(saveMailServer(admin, { ...GMAIL, security: "NONE" })).rejects.toThrow(/unencrypted/);
     await expect(saveMailServer(admin, { ...GMAIL, fromEmail: "not-an-email" })).rejects.toThrow();
     await expect(saveMailServer(admin, { ...GMAIL, fromName: "Evil\r\nBcc: x@y.test" })).rejects.toThrow();
+    // A password without a username would never log in (Gmail: "530 Authentication Required").
+    await expect(saveMailServer(admin, { ...GMAIL, username: "" })).rejects.toThrow(/Add the username/);
   });
 
   it("the first server becomes the default; its password is stored encrypted and never returned", async () => {
@@ -135,6 +137,7 @@ describe("Mail system: servers from the dashboard, one sender, delivery log", ()
     // Editing without a password keeps it; an empty password removes it.
     await saveMailServer(admin, { ...GMAIL, id: s.id, password: undefined, fromName: "Cookhouse Kitchen" });
     expect((await getMailSetup(admin)).servers[0]).toMatchObject({ hasPassword: true, fromName: "Cookhouse Kitchen" });
+    await expect(saveMailServer(admin, { ...GMAIL, id: s.id, username: "", password: undefined })).rejects.toThrow(/Add the username/);
     await saveMailServer(admin, { ...GMAIL, id: s.id, password: "" });
     expect((await getMailSetup(admin)).servers[0].hasPassword).toBe(false);
     await saveMailServer(admin, { ...GMAIL, id: s.id });

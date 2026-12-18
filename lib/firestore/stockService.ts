@@ -12,7 +12,14 @@ import {
   type Unsubscribe,
 } from "firebase/firestore"
 import { db } from "../firebase"
-import { bestEffortMirror, isAccessDeniedError, legacyIamFetch } from "../legacy-iam-client"
+import { bestEffortMirror, isAccessDeniedError, LegacyApiError, legacyIamFetch } from "../legacy-iam-client"
+import {
+  requestStockReason,
+  StockChangePendingError,
+  StockReasonCancelledError,
+  type PendingStockRequest,
+  type StockWriteOpts,
+} from "../stock-change-client"
 import { phase3GetDoc } from "../legacy-phase3-client"
 import {
   ingredientsService,
@@ -83,6 +90,60 @@ export interface StockSubServiceRef {
   name: string
   serviceId: string
   serviceName?: string
+}
+
+const STOCK_LEGACY_PATH = "/api/v1/stock/legacy"
+
+/**
+ * Sends one stock write. When the server needs a reason (an entry dated before today), asks for
+ * one and sends again. When the server files the write for approval instead of applying it,
+ * throws StockChangePendingError so callers do not treat it as saved.
+ */
+async function stockWrite<T = Record<string, unknown>>(
+  method: "POST" | "PATCH" | "DELETE",
+  body: Record<string, unknown>,
+  opts?: StockWriteOpts
+): Promise<T & { applied?: boolean; pendingRequest?: PendingStockRequest }> {
+  let reason = opts?.reason
+  for (let attempt = 0; ; attempt++) {
+    const payload = { ...body, ...(reason ? { reason } : {}), ...(opts?.source ? { source: opts.source } : {}) }
+    const path =
+      method === "DELETE"
+        ? `${STOCK_LEGACY_PATH}?kind=${encodeURIComponent(String(body.kind))}&id=${encodeURIComponent(String(body.id))}`
+        : STOCK_LEGACY_PATH
+    try {
+      const res = await legacyIamFetch<T & { applied?: boolean; pendingRequest?: PendingStockRequest }>(path, {
+        method,
+        body: JSON.stringify(payload),
+      })
+      if (res.applied === false && res.pendingRequest) throw new StockChangePendingError(res.pendingRequest)
+      return res
+    } catch (err) {
+      if (attempt === 0 && err instanceof LegacyApiError && err.code === "REASON_REQUIRED") {
+        const given = await requestStockReason(err.message)
+        if (!given) throw new StockReasonCancelledError()
+        reason = given
+        // Kept on the options so the next write of the same action (an import's other parts) reuses it.
+        if (opts) opts.reason = given
+        continue
+      }
+      throw err
+    }
+  }
+}
+
+async function mirrorBatch(collectionName: string, entries: Array<Record<string, any>>, ids: string[] | undefined) {
+  await bestEffortMirror(async () => {
+    const list = ids || []
+    for (const chunk of chunkArray(entries.map((entry, idx) => ({ entry, id: list[idx] })), 400)) {
+      const batch = writeBatch(db)
+      for (const item of chunk) {
+        const ref = item.id ? doc(db, collectionName, item.id) : doc(collection(db, collectionName))
+        batch.set(ref, { ...item.entry, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+      }
+      await batch.commit()
+    }
+  })
 }
 
 export interface StockWorkspaceDataset {
@@ -591,14 +652,14 @@ export const stockService = {
   },
 
   // ─── OPENING SNAPSHOTS ──────────────────────────────────────────────────────
+  // Every write below may ask for a reason (entries dated before today) and may be sent for
+  // approval instead of applied (entries older than yesterday): see lib/stock-change-client.ts.
   async upsertOpeningSnapshots(
-    entries: Array<Omit<StockOpeningSnapshot, "id" | "updatedAt">>
+    entries: Array<Omit<StockOpeningSnapshot, "id" | "updatedAt">>,
+    opts?: StockWriteOpts
   ): Promise<number> {
     if (!entries.length) return 0
-    const res = await legacyIamFetch<{ count: number }>("/api/v1/stock/legacy", {
-      method: "POST",
-      body: JSON.stringify({ kind: "snapshots", entries }),
-    })
+    const res = await stockWrite<{ count: number }>("POST", { kind: "snapshots", entries }, opts)
     await bestEffortMirror(async () => {
       for (const chunk of chunkArray(entries, 400)) {
         const batch = writeBatch(db)
@@ -617,20 +678,23 @@ export const stockService = {
     return res.count ?? entries.length
   },
 
-  async deleteOpeningSnapshot(id: string): Promise<void> {
-    await legacyIamFetch(`/api/v1/stock/legacy?kind=snapshot&id=${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    })
+  async updateOpeningSnapshot(id: string, data: Partial<StockOpeningSnapshot>, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("PATCH", { kind: "opening", id, data }, opts)
+    await bestEffortMirror(() =>
+      updateDoc(doc(db, COLLECTIONS.OPENING_SNAPSHOTS, id), { ...data, updatedAt: serverTimestamp() })
+    )
+    await notifyStockCacheInvalidate()
+  },
+
+  async deleteOpeningSnapshot(id: string, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("DELETE", { kind: "snapshot", id }, opts)
     await bestEffortMirror(() => deleteDoc(doc(db, COLLECTIONS.OPENING_SNAPSHOTS, id)))
     await notifyStockCacheInvalidate()
   },
 
   // ─── PURCHASES (STOCK IN) ───────────────────────────────────────────────────
-  async addPurchase(entry: Omit<StockPurchaseEntry, "id" | "createdAt" | "updatedAt">): Promise<string> {
-    const res = await legacyIamFetch<{ ids: string[] }>("/api/v1/stock/legacy", {
-      method: "POST",
-      body: JSON.stringify({ kind: "purchases", entries: [entry] }),
-    })
+  async addPurchase(entry: Omit<StockPurchaseEntry, "id" | "createdAt" | "updatedAt">, opts?: StockWriteOpts): Promise<string> {
+    const res = await stockWrite<{ ids: string[] }>("POST", { kind: "purchases", entries: [entry] }, opts)
     const id = res.ids[0]
     await bestEffortMirror(() =>
       setDoc(doc(db, COLLECTIONS.PURCHASES, id), {
@@ -644,53 +708,36 @@ export const stockService = {
   },
 
   async addPurchasesBatch(
-    entries: Array<Omit<StockPurchaseEntry, "id" | "createdAt" | "updatedAt">>
+    entries: Array<Omit<StockPurchaseEntry, "id" | "createdAt" | "updatedAt">>,
+    opts?: StockWriteOpts
   ): Promise<number> {
     if (!entries.length) return 0
-    const res = await legacyIamFetch<{ count: number; ids: string[] }>("/api/v1/stock/legacy", {
-      method: "POST",
-      body: JSON.stringify({ kind: "purchases", entries }),
-    })
-    await bestEffortMirror(async () => {
-      const ids = res.ids || []
-      for (const chunk of chunkArray(entries.map((entry, idx) => ({ entry, id: ids[idx] })), 400)) {
-        const batch = writeBatch(db)
-        for (const item of chunk) {
-          const ref = item.id ? doc(db, COLLECTIONS.PURCHASES, item.id) : doc(collection(db, COLLECTIONS.PURCHASES))
-          batch.set(ref, { ...item.entry, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
-        }
-        await batch.commit()
-      }
-    })
+    const res = await stockWrite<{ count: number; ids: string[] }>("POST", { kind: "purchases", entries }, opts)
+    await mirrorBatch(COLLECTIONS.PURCHASES, entries, res.ids)
     await notifyStockCacheInvalidate()
     return res.count ?? entries.length
   },
 
-  async updatePurchase(id: string, data: Partial<StockPurchaseEntry>): Promise<void> {
-    await legacyIamFetch("/api/v1/stock/legacy", {
-      method: "PATCH",
-      body: JSON.stringify({ kind: "purchase", id, data }),
-    })
+  async updatePurchase(id: string, data: Partial<StockPurchaseEntry>, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("PATCH", { kind: "purchase", id, data }, opts)
     await bestEffortMirror(() =>
       updateDoc(doc(db, COLLECTIONS.PURCHASES, id), { ...data, updatedAt: serverTimestamp() })
     )
     await notifyStockCacheInvalidate()
   },
 
-  async deletePurchase(id: string): Promise<void> {
-    await legacyIamFetch(`/api/v1/stock/legacy?kind=purchase&id=${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    })
+  async deletePurchase(id: string, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("DELETE", { kind: "purchase", id }, opts)
     await bestEffortMirror(() => deleteDoc(doc(db, COLLECTIONS.PURCHASES, id)))
     await notifyStockCacheInvalidate()
   },
 
   // ─── CONSUMPTIONS (MANUAL / EXCEL / DISPATCH) ──────────────────────────────
-  async addConsumption(entry: Omit<StockConsumptionEntry, "id" | "createdAt" | "updatedAt">): Promise<string> {
-    const res = await legacyIamFetch<{ ids: string[] }>("/api/v1/stock/legacy", {
-      method: "POST",
-      body: JSON.stringify({ kind: "consumptions", entries: [entry] }),
-    })
+  async addConsumption(
+    entry: Omit<StockConsumptionEntry, "id" | "createdAt" | "updatedAt">,
+    opts?: StockWriteOpts
+  ): Promise<string> {
+    const res = await stockWrite<{ ids: string[] }>("POST", { kind: "consumptions", entries: [entry] }, opts)
     const id = res.ids[0]
     await bestEffortMirror(() =>
       setDoc(doc(db, COLLECTIONS.CONSUMPTIONS, id), {
@@ -704,53 +751,33 @@ export const stockService = {
   },
 
   async addConsumptionsBatch(
-    entries: Array<Omit<StockConsumptionEntry, "id" | "createdAt" | "updatedAt">>
+    entries: Array<Omit<StockConsumptionEntry, "id" | "createdAt" | "updatedAt">>,
+    opts?: StockWriteOpts
   ): Promise<number> {
     if (!entries.length) return 0
-    const res = await legacyIamFetch<{ count: number; ids: string[] }>("/api/v1/stock/legacy", {
-      method: "POST",
-      body: JSON.stringify({ kind: "consumptions", entries }),
-    })
-    await bestEffortMirror(async () => {
-      const ids = res.ids || []
-      for (const chunk of chunkArray(entries.map((entry, idx) => ({ entry, id: ids[idx] })), 400)) {
-        const batch = writeBatch(db)
-        for (const item of chunk) {
-          const ref = item.id ? doc(db, COLLECTIONS.CONSUMPTIONS, item.id) : doc(collection(db, COLLECTIONS.CONSUMPTIONS))
-          batch.set(ref, { ...item.entry, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
-        }
-        await batch.commit()
-      }
-    })
+    const res = await stockWrite<{ count: number; ids: string[] }>("POST", { kind: "consumptions", entries }, opts)
+    await mirrorBatch(COLLECTIONS.CONSUMPTIONS, entries, res.ids)
     await notifyStockCacheInvalidate()
     return res.count ?? entries.length
   },
 
-  async updateConsumption(id: string, data: Partial<StockConsumptionEntry>): Promise<void> {
-    await legacyIamFetch("/api/v1/stock/legacy", {
-      method: "PATCH",
-      body: JSON.stringify({ kind: "consumption", id, data }),
-    })
+  async updateConsumption(id: string, data: Partial<StockConsumptionEntry>, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("PATCH", { kind: "consumption", id, data }, opts)
     await bestEffortMirror(() =>
       updateDoc(doc(db, COLLECTIONS.CONSUMPTIONS, id), { ...data, updatedAt: serverTimestamp() })
     )
     await notifyStockCacheInvalidate()
   },
 
-  async deleteConsumption(id: string): Promise<void> {
-    await legacyIamFetch(`/api/v1/stock/legacy?kind=consumption&id=${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    })
+  async deleteConsumption(id: string, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("DELETE", { kind: "consumption", id }, opts)
     await bestEffortMirror(() => deleteDoc(doc(db, COLLECTIONS.CONSUMPTIONS, id)))
     await notifyStockCacheInvalidate()
   },
 
   // ─── RANDOM / AD-HOC ITEM ISSUES ────────────────────────────────────────────
-  async addIssue(entry: Omit<StockIssueEntry, "id" | "createdAt" | "updatedAt">): Promise<string> {
-    const res = await legacyIamFetch<{ ids: string[] }>("/api/v1/stock/legacy", {
-      method: "POST",
-      body: JSON.stringify({ kind: "issues", entries: [entry] }),
-    })
+  async addIssue(entry: Omit<StockIssueEntry, "id" | "createdAt" | "updatedAt">, opts?: StockWriteOpts): Promise<string> {
+    const res = await stockWrite<{ ids: string[] }>("POST", { kind: "issues", entries: [entry] }, opts)
     const id = res.ids[0]
     await bestEffortMirror(() =>
       setDoc(doc(db, COLLECTIONS.ISSUES, id), {
@@ -764,43 +791,26 @@ export const stockService = {
   },
 
   async addIssuesBatch(
-    entries: Array<Omit<StockIssueEntry, "id" | "createdAt" | "updatedAt">>
+    entries: Array<Omit<StockIssueEntry, "id" | "createdAt" | "updatedAt">>,
+    opts?: StockWriteOpts
   ): Promise<number> {
     if (!entries.length) return 0
-    const res = await legacyIamFetch<{ count: number; ids: string[] }>("/api/v1/stock/legacy", {
-      method: "POST",
-      body: JSON.stringify({ kind: "issues", entries }),
-    })
-    await bestEffortMirror(async () => {
-      const ids = res.ids || []
-      for (const chunk of chunkArray(entries.map((entry, idx) => ({ entry, id: ids[idx] })), 400)) {
-        const batch = writeBatch(db)
-        for (const item of chunk) {
-          const ref = item.id ? doc(db, COLLECTIONS.ISSUES, item.id) : doc(collection(db, COLLECTIONS.ISSUES))
-          batch.set(ref, { ...item.entry, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
-        }
-        await batch.commit()
-      }
-    })
+    const res = await stockWrite<{ count: number; ids: string[] }>("POST", { kind: "issues", entries }, opts)
+    await mirrorBatch(COLLECTIONS.ISSUES, entries, res.ids)
     await notifyStockCacheInvalidate()
     return res.count ?? entries.length
   },
 
-  async updateIssue(id: string, data: Partial<StockIssueEntry>): Promise<void> {
-    await legacyIamFetch("/api/v1/stock/legacy", {
-      method: "PATCH",
-      body: JSON.stringify({ kind: "issue", id, data }),
-    })
+  async updateIssue(id: string, data: Partial<StockIssueEntry>, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("PATCH", { kind: "issue", id, data }, opts)
     await bestEffortMirror(() =>
       updateDoc(doc(db, COLLECTIONS.ISSUES, id), { ...data, updatedAt: serverTimestamp() })
     )
     await notifyStockCacheInvalidate()
   },
 
-  async deleteIssue(id: string): Promise<void> {
-    await legacyIamFetch(`/api/v1/stock/legacy?kind=issue&id=${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    })
+  async deleteIssue(id: string, opts?: StockWriteOpts): Promise<void> {
+    await stockWrite("DELETE", { kind: "issue", id }, opts)
     await bestEffortMirror(() => deleteDoc(doc(db, COLLECTIONS.ISSUES, id)))
     await notifyStockCacheInvalidate()
   },
