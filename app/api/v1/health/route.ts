@@ -4,6 +4,7 @@ import { ensureCoreDbReady } from "@/src/core/db/bootstrap";
 import { getRawSqlClient } from "@/src/core/db/pool";
 import { getEnv } from "@/src/core/config/env";
 import { cacheGetJson, cacheSetJson } from "@/src/core/cache/redis-cache";
+import { describeMailSetup } from "@/src/core/notify/mail.service";
 
 /** Settings a production deployment cannot run without. Names only are ever reported. */
 const REQUIRED_IN_PRODUCTION = [
@@ -60,6 +61,8 @@ export const GET = withApiHandler({ requireAuth: false }, async () => {
     const cacheRead = await cacheGetJson<{ ts: number }>("platform:health:ping");
     const cacheLatencyMs = Date.now() - cacheStart;
 
+    const mail = await describeMailSetup().catch(() => ({ source: "unknown" as const }));
+
     return NextResponse.json({
       status: missingServerless.length ? "ok_with_warnings" : "ok",
       platform: "INhouseFM",
@@ -76,10 +79,9 @@ export const GET = withApiHandler({ requireAuth: false }, async () => {
         hitSource: cacheRead.source,
         latencyMs: cacheLatencyMs,
       },
-      // Password reset emails need these; without them reset links are not sent.
-      email: env.INHOUSE_SMTP_HOST
-        ? { configured: true, login: Boolean(env.INHOUSE_SMTP_USER && env.INHOUSE_SMTP_PASS) }
-        : { configured: false, missing: ["INHOUSE_SMTP_HOST", "INHOUSE_SMTP_USER", "INHOUSE_SMTP_PASS", "INHOUSE_SMTP_FROM"] },
+      // Where emails (password resets, menus) go: a server set up on the Mail Servers page,
+      // the INHOUSE_SMTP_* fallback variables, or nowhere yet.
+      email: { configured: mail.source === "dashboard" || mail.source === "variables", source: mail.source },
       missingSettings: [...missingRequired, ...missingServerless],
       uptimeSeconds: Math.round(process.uptime()),
     });

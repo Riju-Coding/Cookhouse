@@ -16,7 +16,7 @@ import { hashPassword, randomToken, sha256Hex, uuidv7, verifyPassword } from "@/
 import { describePasswordProblems } from "@/src/core/security/password-policy";
 import { recordAuditInTx } from "@/src/core/audit/audit.service";
 import { getEnv } from "@/src/core/config/env";
-import { isSmtpConfigured, sendSmtpEmail } from "@/src/core/notify/notification.service";
+import { sendMail } from "@/src/core/notify/mail.service";
 import { logger } from "@/src/core/observability/logger";
 
 export const RESET_LINK_TTL_MIN = 30;
@@ -157,7 +157,7 @@ export async function requestPasswordReset(input: {
       resourceType: "user",
       resourceId: user.id,
       ipAddress: ip,
-      diff: { tokenId: id, emailConfigured: isSmtpConfigured() },
+      diff: { tokenId: id },
     });
     return { tokenId: id, user };
   });
@@ -166,12 +166,16 @@ export async function requestPasswordReset(input: {
   const link = `${appBaseUrl(input.requestOrigin)}/reset-password?token=${encodeURIComponent(secret)}`;
   const mail = resetEmail(issued.user.full_name ?? "", link);
   try {
-    const sent = await sendSmtpEmail(issued.user.email, mail.subject, mail.html, mail.text);
-    if (!sent) {
-      logger.error("Password reset email not sent: no SMTP server is configured (INHOUSE_SMTP_HOST)", {
-        meta: { tokenId: issued.tokenId },
-      });
-    }
+    // Delivery problems are in the Mail Servers page's delivery log; the person still
+    // gets the generic answer.
+    await sendMail({
+      to: issued.user.email,
+      subject: mail.subject,
+      html: mail.html,
+      text: mail.text,
+      purpose: "password_reset",
+      requestedBy: issued.user.id,
+    });
   } catch (err) {
     // The person still gets the generic answer; the failure is in the server log.
     logger.error("Password reset email could not be sent", {

@@ -1,5 +1,4 @@
-import nodemailer from "nodemailer";
-import { getEnv } from "@/src/core/config/env";
+import { sendMail } from "@/src/core/notify/mail.service";
 import { withTenantTx } from "@/src/core/db/tenant-tx";
 import type { SqlClient, TenantContext } from "@/src/core/db/types";
 import { uuidv7 } from "@/src/core/security/crypto";
@@ -59,35 +58,11 @@ export async function listMyNotifications(ctx: TenantContext, limit = 30) {
   });
 }
 
-export function isSmtpConfigured(): boolean {
-  return Boolean(getEnv().INHOUSE_SMTP_HOST);
-}
-
-type MailSender = (mail: { from: string; to: string; subject: string; html: string; text?: string }) => Promise<void>;
-let mailSenderForTest: MailSender | null = null;
-/** Tests capture outgoing mail instead of talking to an SMTP server. */
-export function setMailSenderForTest(fn: MailSender | null) {
-  mailSenderForTest = fn;
-}
-
-/** Sends one email. Returns false (and sends nothing) when no SMTP server is configured. */
+/**
+ * Sends one notification email through the platform mail system (Mail Servers page).
+ * Returns true when it was sent; the delivery log has the details either way.
+ */
 export async function sendSmtpEmail(to: string, subject: string, html: string, text?: string): Promise<boolean> {
-  const env = getEnv();
-  const mail = { from: env.INHOUSE_SMTP_FROM, to, subject, html, ...(text ? { text } : {}) };
-  if (mailSenderForTest) {
-    await mailSenderForTest(mail);
-    return true;
-  }
-  if (!env.INHOUSE_SMTP_HOST) return false;
-  const transport = nodemailer.createTransport({
-    host: env.INHOUSE_SMTP_HOST,
-    port: env.INHOUSE_SMTP_PORT,
-    secure: env.INHOUSE_SMTP_PORT === 465,
-    ...(env.INHOUSE_SMTP_USER ? { auth: { user: env.INHOUSE_SMTP_USER, pass: env.INHOUSE_SMTP_PASS ?? "" } } : {}),
-    connectionTimeout: 10_000,
-    greetingTimeout: 10_000,
-    socketTimeout: 15_000,
-  });
-  await transport.sendMail(mail);
-  return true;
+  const result = await sendMail({ to, subject, html, text, purpose: "notification" });
+  return result.status === "SENT";
 }

@@ -169,6 +169,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "devops.deploy:request",
       "devops.release:approve",
       "devops.release:test",
+      "platform.mail:manage",
       "automation.flow:manage",
       "analytics.bi:read",
       "people.directory:read",

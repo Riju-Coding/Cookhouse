@@ -11,7 +11,7 @@ import {
   requestPasswordReset,
   resetPasswordWithToken,
 } from "@/src/core/iam/password-reset.service";
-import { setMailSenderForTest } from "@/src/core/notify/notification.service";
+import { setMailTransportForTest } from "@/src/core/notify/mail.service";
 import { sha256Hex, uuidv7 } from "@/src/core/security/crypto";
 import { RateLimitError, UnauthorizedError } from "@/src/core/errors/problem";
 
@@ -42,8 +42,12 @@ describe("Forgot password: reset link by email", () => {
     await resetTestDatabase();
     await runMigrations();
     await ensureSystemRolesSeeded();
-    setMailSenderForTest(async (mail) => {
-      outbox.push(mail);
+    // A mail server is needed for anything to be sent; the transport is captured.
+    process.env.INHOUSE_SMTP_HOST = "smtp.example.com";
+    resetEnvCacheForTest();
+    setMailTransportForTest(async (_server, msg) => {
+      outbox.push({ to: String((msg.to as string[])[0]), subject: String(msg.subject), html: String(msg.html), text: msg.text as string });
+      return { messageId: "test" };
     });
 
     const vendor = await provisionOrganization(null, { orgType: "VENDOR", legalName: "Cookhouse", displayName: "Cookhouse", slug: "pr-vendor" });
@@ -67,7 +71,9 @@ describe("Forgot password: reset link by email", () => {
   });
 
   afterAll(async () => {
-    setMailSenderForTest(null);
+    setMailTransportForTest(null);
+    delete process.env.INHOUSE_SMTP_HOST;
+    resetEnvCacheForTest();
     await closeDbPools();
   });
 
