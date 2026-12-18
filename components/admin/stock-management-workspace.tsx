@@ -39,6 +39,8 @@ import { StockIngredientPicker } from "@/components/admin/stock-ingredient-picke
 import { DispatchVarianceTab } from "@/components/admin/stock-dispatch-variance-tab"
 import { StockItemTrailDialog } from "@/components/admin/stock-item-trail-dialog"
 import { StockChangeReview } from "@/components/admin/stock-change-review"
+import { StockLedgerDrilldownRow, type DrilldownSection } from "@/components/admin/stock-ledger-drilldown"
+import { StockEntryEditRow, type StockEditMode } from "@/components/admin/stock-entry-editor"
 import { reportStockWriteError, StockReasonPromptHost } from "@/components/admin/stock-reason-prompt"
 import { stockChangeApi, type StockReviewSummary } from "@/lib/stock-change-client"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -81,6 +83,7 @@ import {
   Layers,
   Loader2,
   Package,
+  Pencil,
   Plus,
   Radio,
   RefreshCw,
@@ -209,6 +212,9 @@ export function StockManagementWorkspace() {
 
   // Item Movement History Modal
   const [historyRow, setHistoryRow] = useState<StockLedgerRow | null>(null)
+  // Drill-down under a closing row, and inline edit of one entry in the list tabs (ENG-0022).
+  const [drill, setDrill] = useState<{ ingredientId: string; section: DrilldownSection } | null>(null)
+  const [rowEdit, setRowEdit] = useState<{ key: string; mode: StockEditMode } | null>(null)
 
   // Dispatch Auto-Issue Preview State (Future Engine Bridge)
   const [dispatchDate, setDispatchDate] = useState<string>(() => todayIso())
@@ -1265,6 +1271,64 @@ export function StockManagementWorkspace() {
     )
   }
 
+  const trailPermissions = {
+    editOpening: can.editOpening,
+    editPurchase: can.editPurchase,
+    deletePurchase: can.deletePurchase,
+    editIssue: can.editIssue,
+    deleteIssue: can.deleteIssue,
+  }
+
+  /** A ledger number that opens (or switches) the drill-down for its row. */
+  const drillCell = (row: StockLedgerRow, section: DrilldownSection, label: string, color: string) => {
+    const active = drill?.ingredientId === row.ingredientId && drill.section === section
+    return (
+      <button
+        type="button"
+        title="Show where this comes from and change entries"
+        onClick={() => setDrill(active ? null : { ingredientId: row.ingredientId, section })}
+        className={`tabular-nums underline decoration-dotted underline-offset-2 hover:decoration-solid ${color} ${
+          active ? "rounded bg-white px-1 ring-1 ring-indigo-400" : ""
+        }`}
+      >
+        {label}
+      </button>
+    )
+  }
+
+  /** Edit / delete buttons for a row in the Purchases, Issues and Opening lists. */
+  const rowEditButtons = (key: string, canEditRow: boolean, canDeleteRow: boolean, what: string) => (
+    <div className="inline-flex items-center">
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className="h-7 w-7"
+        disabled={!canEditRow}
+        title={canEditRow ? `Edit ${what}` : `Your role cannot edit ${what}s`}
+        onClick={() => setRowEdit(rowEdit?.key === key && rowEdit.mode === "edit" ? null : { key, mode: "edit" })}
+      >
+        <Pencil className="h-3.5 w-3.5" />
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className="h-7 w-7 text-rose-600"
+        disabled={!canDeleteRow}
+        title={canDeleteRow ? `Delete ${what}` : `Your role cannot delete ${what}s`}
+        onClick={() => setRowEdit(rowEdit?.key === key && rowEdit.mode === "delete" ? null : { key, mode: "delete" })}
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </Button>
+    </div>
+  )
+
+  const finishRowEdit = async () => {
+    setRowEdit(null)
+    await reloadAfterChange()
+  }
+
   return (
     <div className="space-y-5 max-w-[1600px] mx-auto pb-12">
       {/* ─── Header ────────────────────────────────────────────────────────── */}
@@ -1805,7 +1869,12 @@ export function StockManagementWorkspace() {
                       </TableRow>
                     ) : (
                       pagedLedgerRows.map((row) => (
-                        <TableRow key={row.ingredientId} className={row.isNegative ? "bg-rose-50/40" : ""}>
+                        <React.Fragment key={row.ingredientId}>
+                        <TableRow
+                          className={`${row.isNegative ? "bg-rose-50/40" : ""} ${
+                            drill?.ingredientId === row.ingredientId ? "bg-indigo-50/70" : ""
+                          }`}
+                        >
                           <TableCell className="text-xs">
                             <button
                               type="button"
@@ -1827,12 +1896,19 @@ export function StockManagementWorkspace() {
                           </TableCell>
                           {ledgerViewMode !== "amount" && (
                             <>
-                              <TableCell className="text-xs text-right tabular-nums">{fmtQty(row.openingQty)}</TableCell>
+                              <TableCell className="text-xs text-right tabular-nums">
+                                {drillCell(row, "opening", fmtQty(row.openingQty), "text-slate-900")}
+                              </TableCell>
                               <TableCell className="text-xs text-right tabular-nums text-emerald-700 font-medium">
-                                {row.purchaseQty > 0 ? `+${fmtQty(row.purchaseQty)}` : "0"}
+                                {drillCell(row, "purchase", row.purchaseQty > 0 ? `+${fmtQty(row.purchaseQty)}` : "0", "text-emerald-700")}
                               </TableCell>
                               <TableCell className="text-xs text-right tabular-nums text-rose-700 font-medium">
-                                {row.totalConsumptionQty > 0 ? `-${fmtQty(row.totalConsumptionQty)}` : "0"}
+                                {drillCell(
+                                  row,
+                                  "issued",
+                                  row.totalConsumptionQty > 0 ? `-${fmtQty(row.totalConsumptionQty)}` : "0",
+                                  "text-rose-700"
+                                )}
                               </TableCell>
                               <TableCell
                                 className={`text-xs text-right tabular-nums font-bold ${
@@ -1845,12 +1921,14 @@ export function StockManagementWorkspace() {
                           )}
                           {ledgerViewMode !== "qty" && (
                             <>
-                              <TableCell className="text-xs text-right tabular-nums">{fmtInr(row.openingAmount)}</TableCell>
+                              <TableCell className="text-xs text-right tabular-nums">
+                                {drillCell(row, "opening", fmtInr(row.openingAmount), "text-slate-900")}
+                              </TableCell>
                               <TableCell className="text-xs text-right tabular-nums text-emerald-700">
-                                {fmtInr(row.purchaseAmount)}
+                                {drillCell(row, "purchase", fmtInr(row.purchaseAmount), "text-emerald-700")}
                               </TableCell>
                               <TableCell className="text-xs text-right tabular-nums text-rose-700">
-                                {fmtInr(row.totalConsumptionAmount)}
+                                {drillCell(row, "issued", fmtInr(row.totalConsumptionAmount), "text-rose-700")}
                               </TableCell>
                               <TableCell
                                 className={`text-xs text-right tabular-nums font-bold ${
@@ -1898,6 +1976,28 @@ export function StockManagementWorkspace() {
                             </div>
                           </TableCell>
                         </TableRow>
+                        {drill?.ingredientId === row.ingredientId && (
+                          <StockLedgerDrilldownRow
+                            colSpan={4 + (ledgerViewMode !== "amount" ? 4 : 0) + (ledgerViewMode !== "qty" ? 4 : 0)}
+                            section={drill.section}
+                            onSectionChange={(section) => setDrill({ ingredientId: row.ingredientId, section })}
+                            onClose={() => setDrill(null)}
+                            ingredientId={row.ingredientId}
+                            ingredientName={row.ingredientName}
+                            unit={row.unit}
+                            fromDate={fromDate}
+                            toDate={toDate}
+                            snapshots={dataset.snapshots}
+                            purchases={dataset.purchases}
+                            consumptions={dataset.consumptions}
+                            issues={dataset.issues}
+                            can={trailPermissions}
+                            isApprover={Boolean(reviewSummary?.isApprover)}
+                            onChanged={reloadAfterChange}
+                            onOpenTrail={() => setHistoryRow(row)}
+                          />
+                        )}
+                        </React.Fragment>
                       ))
                     )}
                   </TableBody>
@@ -2438,7 +2538,7 @@ export function StockManagementWorkspace() {
                     <TableHead className="text-xs text-right">Qty</TableHead>
                     <TableHead className="text-xs text-right">Rate (₹)</TableHead>
                     <TableHead className="text-xs text-right">Amount (₹)</TableHead>
-                    <TableHead className="w-12"></TableHead>
+                    <TableHead className="w-20"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -2450,7 +2550,8 @@ export function StockManagementWorkspace() {
                     </TableRow>
                   ) : (
                     periodPurchases.slice(0, 150).map((p) => (
-                      <TableRow key={p.id}>
+                      <React.Fragment key={p.id}>
+                      <TableRow className={rowEdit?.key === `purchase:${p.id}` ? "bg-indigo-50/60" : ""}>
                         <TableCell className="text-xs">{p.date}</TableCell>
                         <TableCell className="text-xs font-medium">
                           {p.ingredientName}
@@ -2466,28 +2567,21 @@ export function StockManagementWorkspace() {
                         </TableCell>
                         <TableCell className="text-xs text-right">₹{fmtInr(p.rate)}</TableCell>
                         <TableCell className="text-xs text-right font-semibold">₹{fmtInr(p.amount)}</TableCell>
-                        <TableCell>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-rose-600"
-                            disabled={!can.deletePurchase}
-                            title={can.deletePurchase ? "Delete purchase" : "Your role cannot delete purchases"}
-                            onClick={async () => {
-                              if (!allowed(can.deletePurchase, "delete purchases")) return
-                              try {
-                                await stockService.deletePurchase(p.id)
-                                await reloadAfterChange()
-                              } catch (err: any) {
-                                reportStockWriteError(err, "Delete failed")
-                              }
-                            }}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                        <TableCell className="text-right">
+                          {rowEditButtons(`purchase:${p.id}`, can.editPurchase, can.deletePurchase, "purchase")}
                         </TableCell>
                       </TableRow>
+                      {rowEdit?.key === `purchase:${p.id}` && (
+                        <StockEntryEditRow
+                          colSpan={7}
+                          entry={{ kind: "purchase", id: p.id, date: p.date, qty: Number(p.qty) || 0, rate: Number(p.rate) || 0, unit: p.unit, title: `${p.ingredientName} · ${p.supplierName || "purchase"}` }}
+                          mode={rowEdit.mode}
+                          isApprover={Boolean(reviewSummary?.isApprover)}
+                          onCancel={() => setRowEdit(null)}
+                          onDone={finishRowEdit}
+                        />
+                      )}
+                      </React.Fragment>
                     ))
                   )}
                 </TableBody>
@@ -2919,7 +3013,7 @@ export function StockManagementWorkspace() {
                     <TableHead className="text-xs text-right">Qty</TableHead>
                     <TableHead className="text-xs text-right">Amount (₹)</TableHead>
                     <TableHead className="text-xs">Reason / Slip</TableHead>
-                    <TableHead className="w-12"></TableHead>
+                    <TableHead className="w-20"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -2931,7 +3025,8 @@ export function StockManagementWorkspace() {
                     </TableRow>
                   ) : (
                     periodIssues.slice(0, 150).map((iss) => (
-                      <TableRow key={iss.id}>
+                      <React.Fragment key={iss.id}>
+                      <TableRow className={rowEdit?.key === `issue:${iss.id}` ? "bg-indigo-50/60" : ""}>
                         <TableCell className="text-xs">{iss.date}</TableCell>
                         <TableCell className="text-xs font-medium">{iss.ingredientName}</TableCell>
                         <TableCell className="text-xs">
@@ -2978,28 +3073,21 @@ export function StockManagementWorkspace() {
                         <TableCell className="text-xs text-slate-500">
                           {iss.reason} {iss.slipNo ? `[#${iss.slipNo}]` : ""}
                         </TableCell>
-                        <TableCell>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-rose-600"
-                            disabled={!can.deleteIssue}
-                            title={can.deleteIssue ? "Delete issue" : "Your role cannot delete issues"}
-                            onClick={async () => {
-                              if (!allowed(can.deleteIssue, "delete issues")) return
-                              try {
-                                await stockService.deleteIssue(iss.id)
-                                await reloadAfterChange()
-                              } catch (err: any) {
-                                reportStockWriteError(err, "Delete failed")
-                              }
-                            }}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                        <TableCell className="text-right">
+                          {rowEditButtons(`issue:${iss.id}`, can.editIssue, can.deleteIssue, "issue")}
                         </TableCell>
                       </TableRow>
+                      {rowEdit?.key === `issue:${iss.id}` && (
+                        <StockEntryEditRow
+                          colSpan={8}
+                          entry={{ kind: "issue", id: iss.id, date: iss.date, qty: Number(iss.qty) || 0, rate: Number(iss.rate) || 0, unit: iss.unit, title: `${iss.ingredientName} · ${iss.serviceName || iss.companyName || iss.departmentName || iss.issuedTo}` }}
+                          mode={rowEdit.mode}
+                          isApprover={Boolean(reviewSummary?.isApprover)}
+                          onCancel={() => setRowEdit(null)}
+                          onDone={finishRowEdit}
+                        />
+                      )}
+                      </React.Fragment>
                     ))
                   )}
                 </TableBody>
@@ -3128,7 +3216,7 @@ export function StockManagementWorkspace() {
                     <TableHead className="text-xs text-right">Rate (₹)</TableHead>
                     <TableHead className="text-xs text-right">Opening Amt (₹)</TableHead>
                     <TableHead className="text-xs">Source / Notes</TableHead>
-                    <TableHead className="w-12"></TableHead>
+                    <TableHead className="w-20"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -3140,7 +3228,8 @@ export function StockManagementWorkspace() {
                     </TableRow>
                   ) : (
                     filteredSnapshots.slice(0, 150).map((s) => (
-                      <TableRow key={s.id}>
+                      <React.Fragment key={s.id}>
+                      <TableRow className={rowEdit?.key === `opening:${s.id}` ? "bg-indigo-50/60" : ""}>
                         <TableCell className="text-xs">{s.effectiveDate}</TableCell>
                         <TableCell className="text-xs font-medium">{s.ingredientName}</TableCell>
                         <TableCell className="text-xs text-right font-semibold">
@@ -3154,28 +3243,21 @@ export function StockManagementWorkspace() {
                           </Badge>
                           {s.notes || ""}
                         </TableCell>
-                        <TableCell>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-rose-600"
-                            disabled={!can.editOpening}
-                            title={can.editOpening ? "Delete opening entry" : "Your role cannot change opening stock"}
-                            onClick={async () => {
-                              if (!allowed(can.editOpening, "change opening stock")) return
-                              try {
-                                await stockService.deleteOpeningSnapshot(s.id)
-                                await reloadAfterChange()
-                              } catch (err: any) {
-                                reportStockWriteError(err, "Delete failed")
-                              }
-                            }}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                        <TableCell className="text-right">
+                          {rowEditButtons(`opening:${s.id}`, can.editOpening, can.editOpening, "opening entry")}
                         </TableCell>
                       </TableRow>
+                      {rowEdit?.key === `opening:${s.id}` && (
+                        <StockEntryEditRow
+                          colSpan={7}
+                          entry={{ kind: "opening", id: s.id, date: s.effectiveDate, qty: Number(s.openingQty) || 0, rate: Number(s.rate) || 0, unit: s.unit, title: `${s.ingredientName} · opening` }}
+                          mode={rowEdit.mode}
+                          isApprover={Boolean(reviewSummary?.isApprover)}
+                          onCancel={() => setRowEdit(null)}
+                          onDone={finishRowEdit}
+                        />
+                      )}
+                      </React.Fragment>
                     ))
                   )}
                 </TableBody>
@@ -3264,13 +3346,7 @@ export function StockManagementWorkspace() {
           purchases={dataset.purchases}
           consumptions={dataset.consumptions}
           issues={dataset.issues}
-          can={{
-            editOpening: can.editOpening,
-            editPurchase: can.editPurchase,
-            deletePurchase: can.deletePurchase,
-            editIssue: can.editIssue,
-            deleteIssue: can.deleteIssue,
-          }}
+          can={trailPermissions}
           isApprover={Boolean(reviewSummary?.isApprover)}
           onChanged={reloadAfterChange}
         />

@@ -1,11 +1,9 @@
 "use client"
 
 import React, { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertTriangle, History, Loader2, Pencil, ShieldAlert, Trash2 } from "lucide-react"
+import { AlertTriangle, History, Loader2, Pencil, Trash2 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import {
   Dialog,
   DialogContent,
@@ -16,7 +14,6 @@ import {
 } from "@/components/ui/dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { toast } from "@/hooks/use-toast"
-import { stockService } from "@/lib/firestore/stockService"
 import { buildItemTrail, TRAIL_GROUP_LABELS, type TrailEntry, type TrailGroup } from "@/lib/stock-trail"
 import { stockChangeApi, type StockChangeView, type StockEntryKind } from "@/lib/stock-change-client"
 import type {
@@ -25,7 +22,7 @@ import type {
   StockOpeningSnapshot,
   StockPurchaseEntry,
 } from "@/lib/stock-management"
-import { reportStockWriteError } from "@/components/admin/stock-reason-prompt"
+import { StockEntryEditRow, type EditableStockEntry, type StockEditMode } from "@/components/admin/stock-entry-editor"
 
 const qtyFmt = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 3 })
 const inrFmt = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -122,7 +119,6 @@ interface Props {
   onChanged: () => Promise<void> | void
 }
 
-type EditState = { entry: TrailEntry; qty: string; rate: string; reason: string; mode: "edit" | "delete" }
 
 export function StockItemTrailDialog(props: Props) {
   const { open, onOpenChange, ingredientId, ingredientName, unit, fromDate, toDate, can, isApprover } = props
@@ -144,8 +140,7 @@ export function StockItemTrailDialog(props: Props) {
   const [changesLoading, setChangesLoading] = useState(false)
   const [historyFor, setHistoryFor] = useState<string | null>(null)
   const [history, setHistory] = useState<StockChangeView[]>([])
-  const [edit, setEdit] = useState<EditState | null>(null)
-  const [saving, setSaving] = useState(false)
+  const [editing, setEditing] = useState<{ key: string; mode: StockEditMode } | null>(null)
   const [showEarlier, setShowEarlier] = useState(false)
 
   const today = istToday()
@@ -167,7 +162,7 @@ export function StockItemTrailDialog(props: Props) {
     if (open) {
       void loadChanges()
       setHistoryFor(null)
-      setEdit(null)
+      setEditing(null)
       setShowEarlier(false)
     }
   }, [open, loadChanges])
@@ -204,60 +199,23 @@ export function StockItemTrailDialog(props: Props) {
   const canDelete = (e: TrailEntry) =>
     e.kind === "opening" ? can.editOpening : e.kind === "purchase" ? can.deletePurchase : can.deleteIssue
 
-  const startEdit = (entry: TrailEntry, mode: "edit" | "delete") => {
-    const raw = entry.entry as any
-    const qty = entry.kind === "opening" ? Number(raw.openingQty) || 0 : Math.abs(entry.qty)
-    setEdit({ entry, mode, qty: String(qty), rate: String(Number(raw.rate) || 0), reason: "" })
+  const toEditable = (e: TrailEntry): EditableStockEntry => {
+    const raw = e.entry as any
+    return {
+      kind: e.kind,
+      id: e.id,
+      date: e.date,
+      qty: e.kind === "opening" ? Number(raw.openingQty) || 0 : Math.abs(e.qty),
+      rate: Number(raw.rate) || 0,
+      unit: e.unit || unit,
+      title: `${ingredientName} · ${e.label}`,
+    }
   }
 
-  const needsReason = (e: TrailEntry) => e.date < today
-  const needsApproval = (e: TrailEntry) => !isApprover && e.date < cutoff
-
-  const save = async () => {
-    if (!edit) return
-    const { entry, mode } = edit
-    const reason = edit.reason.trim()
-    if (needsReason(entry) && !reason) {
-      toast({ title: "Reason needed", description: "Say why this entry dated before today is being changed.", variant: "destructive" })
-      return
-    }
-    const opts = { reason: reason || undefined }
-    setSaving(true)
-    try {
-      if (mode === "delete") {
-        if (entry.kind === "opening") await stockService.deleteOpeningSnapshot(entry.id, opts)
-        else if (entry.kind === "purchase") await stockService.deletePurchase(entry.id, opts)
-        else if (entry.kind === "consumption") await stockService.deleteConsumption(entry.id, opts)
-        else await stockService.deleteIssue(entry.id, opts)
-      } else {
-        const qty = Number(edit.qty)
-        const rate = Number(edit.rate)
-        if (!Number.isFinite(qty) || qty < 0 || !Number.isFinite(rate) || rate < 0) {
-          toast({ title: "Check the numbers", description: "Quantity and rate must be zero or more.", variant: "destructive" })
-          setSaving(false)
-          return
-        }
-        const amount = Math.round(qty * rate * 100) / 100
-        if (entry.kind === "opening") {
-          await stockService.updateOpeningSnapshot(entry.id, { openingQty: qty, rate, openingAmount: amount }, opts)
-        } else if (entry.kind === "purchase") {
-          await stockService.updatePurchase(entry.id, { qty, rate, amount }, opts)
-        } else if (entry.kind === "consumption") {
-          await stockService.updateConsumption(entry.id, { qty, rate, amount }, opts)
-        } else {
-          await stockService.updateIssue(entry.id, { qty, rate, amount }, opts)
-        }
-      }
-      toast({ title: mode === "delete" ? "Entry deleted" : "Entry updated", description: "The change is recorded in the item history." })
-      setEdit(null)
-      await props.onChanged()
-      await loadChanges()
-    } catch (err) {
-      reportStockWriteError(err, mode === "delete" ? "Delete failed" : "Update failed")
-      if ((err as Error)?.name === "StockChangePendingError") setEdit(null)
-    } finally {
-      setSaving(false)
-    }
+  const finishEdit = async () => {
+    setEditing(null)
+    await props.onChanged()
+    await loadChanges()
   }
 
   const anchorEntry: TrailEntry | null = trail.anchor
@@ -317,7 +275,7 @@ export function StockItemTrailDialog(props: Props) {
               <History className="h-3.5 w-3.5" />
             </Button>
             {canEdit(e) && (
-              <Button variant="ghost" size="icon" className="h-7 w-7" title="Edit" onClick={() => startEdit(e, "edit")}>
+              <Button variant="ghost" size="icon" className="h-7 w-7" title="Edit" onClick={() => setEditing({ key, mode: "edit" })}>
                 <Pencil className="h-3.5 w-3.5" />
               </Button>
             )}
@@ -327,13 +285,23 @@ export function StockItemTrailDialog(props: Props) {
                 size="icon"
                 className="h-7 w-7 text-rose-600"
                 title="Delete"
-                onClick={() => startEdit(e, "delete")}
+                onClick={() => setEditing({ key, mode: "delete" })}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
             )}
           </TableCell>
         </TableRow>
+        {editing?.key === key && (
+          <StockEntryEditRow
+            colSpan={6}
+            entry={toEditable(e)}
+            mode={editing.mode}
+            isApprover={isApprover}
+            onCancel={() => setEditing(null)}
+            onDone={finishEdit}
+          />
+        )}
         {historyFor === key && (
           <TableRow>
             <TableCell colSpan={6} className="bg-slate-50 pl-8">
@@ -447,51 +415,6 @@ export function StockItemTrailDialog(props: Props) {
                 Opening entries also exist for{" "}
                 {trail.unusedOpenings.map((s) => `${s.effectiveDate} (${fq(Number(s.openingQty))})`).join(", ")}. They are not used for
                 this period, which starts from the opening on {trail.anchor?.effectiveDate || "—"}. Start the period on that date to use it.
-              </div>
-            </div>
-          )}
-
-          {edit && (
-            <div className="rounded-md border-2 border-indigo-200 bg-indigo-50/40 p-3 space-y-2">
-              <div className="text-sm font-semibold">
-                {edit.mode === "delete" ? "Delete" : "Edit"} {TRAIL_GROUP_LABELS[edit.entry.group].toLowerCase()} · {edit.entry.label} ·{" "}
-                {edit.entry.date}
-              </div>
-              {needsApproval(edit.entry) && (
-                <div className="flex items-center gap-1.5 text-xs text-amber-800">
-                  <ShieldAlert className="h-3.5 w-3.5" />
-                  This date is older than yesterday: the change is sent to an approver and applies only after approval.
-                </div>
-              )}
-              {edit.mode === "edit" && (
-                <div className="grid grid-cols-2 gap-2 max-w-sm">
-                  <div>
-                    <Label className="text-xs">Quantity ({edit.entry.unit})</Label>
-                    <Input type="number" min="0" step="any" value={edit.qty} onChange={(e) => setEdit({ ...edit, qty: e.target.value })} />
-                  </div>
-                  <div>
-                    <Label className="text-xs">Rate (₹)</Label>
-                    <Input type="number" min="0" step="any" value={edit.rate} onChange={(e) => setEdit({ ...edit, rate: e.target.value })} />
-                  </div>
-                </div>
-              )}
-              <div>
-                <Label className="text-xs">Reason {needsReason(edit.entry) ? "(required)" : "(optional)"}</Label>
-                <Input
-                  value={edit.reason}
-                  maxLength={500}
-                  onChange={(e) => setEdit({ ...edit, reason: e.target.value })}
-                  placeholder="Why is this entry wrong?"
-                />
-              </div>
-              <div className="flex gap-2">
-                <Button size="sm" disabled={saving} variant={edit.mode === "delete" ? "destructive" : "default"} onClick={save}>
-                  {saving && <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" />}
-                  {needsApproval(edit.entry) ? "Send for approval" : edit.mode === "delete" ? "Delete entry" : "Save change"}
-                </Button>
-                <Button size="sm" variant="outline" disabled={saving} onClick={() => setEdit(null)}>
-                  Cancel
-                </Button>
               </div>
             </div>
           )}
