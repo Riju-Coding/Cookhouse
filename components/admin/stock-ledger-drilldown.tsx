@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useMemo, useState } from "react"
-import { ChevronDown, ChevronRight, Pencil, Trash2, X } from "lucide-react"
+import { ChevronDown, ChevronRight, Pencil, Plus, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { buildItemTrail, TRAIL_GROUP_LABELS, type TrailEntry, type TrailGroup } from "@/lib/stock-trail"
@@ -11,7 +11,8 @@ import type {
   StockOpeningSnapshot,
   StockPurchaseEntry,
 } from "@/lib/stock-management"
-import { StockEntryEditRow, type EditableStockEntry, type StockEditMode } from "@/components/admin/stock-entry-editor"
+import { StockEntryEditRow, type StockEditMode } from "@/components/admin/stock-entry-editor"
+import { DESTINATION_LABELS, type IssueDestination } from "@/components/admin/stock-entry-form"
 
 export type DrilldownSection = "opening" | "purchase" | "issued"
 
@@ -36,6 +37,8 @@ const GROUP_COLOR: Record<TrailGroup, { bar: string; text: string; bg: string }>
 const ISSUE_GROUP_ORDER: TrailGroup[] = ["kitchen_meals", "department", "personal", "client", "wastage", "consumption", "other"]
 
 export interface DrilldownPermissions {
+  createPurchase: boolean
+  createIssue: boolean
   editOpening: boolean
   editPurchase: boolean
   deletePurchase: boolean
@@ -69,7 +72,7 @@ interface Props {
  * period come from, grouped by source, with inline edit and delete on every entry.
  */
 export function StockLedgerDrilldownRow(props: Props) {
-  const { colSpan, section, ingredientName, unit, fromDate, toDate, can, isApprover } = props
+  const { colSpan, section, ingredientName, unit, fromDate, toDate, can } = props
   const trail = useMemo(
     () =>
       buildItemTrail({
@@ -85,6 +88,9 @@ export function StockLedgerDrilldownRow(props: Props) {
   )
   const [editing, setEditing] = useState<{ key: string; mode: StockEditMode } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<TrailGroup>>(new Set())
+  const [adding, setAdding] = useState<{ kind: "purchase" | "issue"; destination?: IssueDestination } | null>(null)
+  const istToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())
+  const addDate = toDate > istToday ? istToday : toDate
 
   const periodEntries = trail.days.filter((d) => !d.beforePeriod).flatMap((d) => d.entries)
   const purchases = periodEntries.filter((e) => e.kind === "purchase")
@@ -103,19 +109,6 @@ export function StockLedgerDrilldownRow(props: Props) {
     return { group: g, list, qty, amount: list.reduce((s, e) => s + e.amount, 0) }
   }).filter((g) => g.list.length > 0)
 
-  const toEditable = (e: TrailEntry): EditableStockEntry => {
-    const raw = e.entry as any
-    return {
-      kind: e.kind,
-      id: e.id,
-      date: e.date,
-      qty: e.kind === "opening" ? Number(raw.openingQty) || 0 : Math.abs(e.qty),
-      rate: Number(raw.rate) || 0,
-      unit: e.unit || unit,
-      title: `${ingredientName} · ${e.label}`,
-    }
-  }
-
   const canEdit = (e: TrailEntry) =>
     e.kind === "opening" ? can.editOpening : e.kind === "purchase" ? can.editPurchase : can.editIssue
   const canDelete = (e: TrailEntry) =>
@@ -123,8 +116,37 @@ export function StockLedgerDrilldownRow(props: Props) {
 
   const done = async () => {
     setEditing(null)
+    setAdding(null)
     await props.onChanged()
   }
+
+  const addButton = (label: string, next: { kind: "purchase" | "issue"; destination?: IssueDestination }) => (
+    <Button
+      key={label}
+      variant="outline"
+      size="sm"
+      className="h-7 text-xs bg-white"
+      onClick={() => {
+        setEditing(null)
+        setAdding(next)
+      }}
+    >
+      <Plus className="h-3 w-3 mr-1" />
+      {label}
+    </Button>
+  )
+
+  const addBar =
+    section === "purchase" && can.createPurchase ? (
+      <div className="flex flex-wrap items-center gap-1.5 mb-2">{addButton("Add purchase", { kind: "purchase" })}</div>
+    ) : section === "issued" && can.createIssue ? (
+      <div className="flex flex-wrap items-center gap-1.5 mb-2">
+        <span className="text-[11px] text-slate-500 mr-1">Add issue to:</span>
+        {(Object.keys(DESTINATION_LABELS) as IssueDestination[]).map((d) =>
+          addButton(DESTINATION_LABELS[d], { kind: "issue", destination: d })
+        )}
+      </div>
+    ) : null
 
   const entryRows = (e: TrailEntry, showLabel: boolean) => {
     const key = `${e.kind}:${e.id}`
@@ -150,7 +172,10 @@ export function StockLedgerDrilldownRow(props: Props) {
                 size="icon"
                 className="h-7 w-7"
                 title="Edit"
-                onClick={() => setEditing({ key, mode: "edit" })}
+                onClick={() => {
+                  setAdding(null)
+                  setEditing({ key, mode: "edit" })
+                }}
               >
                 <Pencil className="h-3.5 w-3.5" />
               </Button>
@@ -161,7 +186,10 @@ export function StockLedgerDrilldownRow(props: Props) {
                 size="icon"
                 className="h-7 w-7 text-rose-600"
                 title="Delete"
-                onClick={() => setEditing({ key, mode: "delete" })}
+                onClick={() => {
+                  setAdding(null)
+                  setEditing({ key, mode: "delete" })
+                }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
@@ -171,9 +199,7 @@ export function StockLedgerDrilldownRow(props: Props) {
         {editing?.key === key && (
           <StockEntryEditRow
             colSpan={7}
-            entry={toEditable(e)}
-            mode={editing.mode}
-            isApprover={isApprover}
+            target={{ mode: editing.mode, kind: e.kind, entry: e.entry as Record<string, any> }}
             onCancel={() => setEditing(null)}
             onDone={done}
           />
@@ -187,6 +213,7 @@ export function StockLedgerDrilldownRow(props: Props) {
       type="button"
       onClick={() => {
         setEditing(null)
+        setAdding(null)
         props.onSectionChange(key)
       }}
       className={`px-3 py-1.5 text-xs rounded-md border transition-colors ${
@@ -259,6 +286,7 @@ export function StockLedgerDrilldownRow(props: Props) {
           </div>
         )}
 
+        {addBar}
         <div className="rounded-md border bg-white overflow-hidden">
           <Table>
             <TableHeader>
@@ -275,6 +303,14 @@ export function StockLedgerDrilldownRow(props: Props) {
               </TableRow>
             </TableHeader>
             <TableBody>
+              {adding && (
+                <StockEntryEditRow
+                  colSpan={7}
+                  target={{ mode: "add", kind: adding.kind, ingredientId: props.ingredientId, date: addDate, destination: adding.destination }}
+                  onCancel={() => setAdding(null)}
+                  onDone={done}
+                />
+              )}
               {section === "opening" && (
                 <>
                   {anchorEntry ? (
