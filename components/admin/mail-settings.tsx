@@ -240,7 +240,14 @@ export function MailSettings() {
     setPreset(key)
     const p = PRESETS.find((x) => x.key === key)
     if (!p || !form) return
-    setForm({ ...form, host: p.host, port: String(p.port), security: p.security, name: form.name || p.label })
+    setForm({
+      ...form,
+      host: p.host,
+      port: String(p.port),
+      security: p.security,
+      name: form.name || p.label,
+      username: form.username || form.fromEmail,
+    })
   }
 
   const save = async (e: React.FormEvent) => {
@@ -577,8 +584,11 @@ export function MailSettings() {
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-2">
-                  <Label htmlFor="ms-user">Username</Label>
+                  <Label htmlFor="ms-user">Username (login)</Label>
                   <Input id="ms-user" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} placeholder="it-team@cookhouse.in" autoComplete="off" />
+                  {!form.username.trim() && (form.password || (form.hasPassword && !form.clearPassword)) && (
+                    <p className="text-xs text-amber-700">Add the username too: usually the full email address.</p>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="ms-pass">Password</Label>
