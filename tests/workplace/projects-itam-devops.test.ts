@@ -190,6 +190,13 @@ describe("Stage 5B — Projects, Meetings, ITAM/GRC & KMS-Encrypted DevOps CAB C
       provider: "GITHUB",
       repoFullName: "inhousefm/core-platform",
     });
+    // Registering the same repo again is not an error and keeps the same row.
+    const again = await registerRepository(dev1Ctx, {
+      integrationId: integ.integrationId,
+      provider: "GITHUB",
+      repoFullName: "inhousefm/core-platform",
+    });
+    expect(again.id).toBe(repo.id);
 
     const webhookBody = JSON.stringify({
       tenantId: opTenantId,

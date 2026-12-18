@@ -19,9 +19,11 @@ import {
 } from "@/src/modules/workplace/release-pipeline.service";
 
 // ─── A tiny in-memory GitHub + Vercel ───────────────────────────────────────
-const SHA = { live: "a".repeat(40), testing: "b".repeat(40), feature: "c".repeat(40), merged: "d".repeat(40) };
+const SHA = { live: "a".repeat(40), testing: "b".repeat(40), feature: "c".repeat(40), merged: "d".repeat(40), older: "e".repeat(40) };
 const gh = {
   refs: { main: SHA.live, staging: SHA.testing, "feature/menu": SHA.feature } as Record<string, string>,
+  // Heads the staging branch has pointed at (GitHub activity API).
+  stagingHeads: [SHA.testing] as string[],
   deployments: [] as Array<{ id: number; sha: string; environment: string; state: string; url: string }>,
   compareStatus: "ahead",
   calls: [] as Array<{ method: string; path: string; body?: any }>,
@@ -39,7 +41,17 @@ setGitHubFetchForTest(async (url, init) => {
   const body = init.body ? JSON.parse(String(init.body)) : undefined;
   gh.calls.push({ method, path, body });
   if (method === "GET" && path === "/branches") return json(200, Object.entries(gh.refs).map(([name, sha]) => ({ name, commit: { sha } })));
-  if (method === "GET" && path === "/commits") return json(200, [commit(gh.refs[u.searchParams.get("sha")!], `head of ${u.searchParams.get("sha")}`)]);
+  if (method === "GET" && path === "/commits") {
+    const branch = u.searchParams.get("sha")!;
+    const list = [commit(gh.refs[branch], `head of ${branch}`)];
+    // An older commit that reached staging as history of a sent branch, never as its head.
+    if (branch === "staging") list.push(commit(SHA.older, "older branch work"));
+    return json(200, list);
+  }
+  if (method === "GET" && path === "/activity") {
+    expect(u.searchParams.get("ref")).toBe("refs/heads/staging");
+    return json(200, gh.stagingHeads.map((after) => ({ activity_type: "push", ref: "refs/heads/staging", before: "0".repeat(40), after })));
+  }
   if (method === "GET" && path.startsWith("/commits/")) return json(200, commit(path.split("/")[2], "feature work"));
   if (method === "GET" && path === "/actions/runs") return json(200, { workflow_runs: [{ id: 77, name: "CI", head_branch: "staging", head_sha: SHA.testing, status: "completed", conclusion: "success", html_url: "https://ci/77", event: "push", run_started_at: "2026-12-18T08:01:00Z", updated_at: "2026-12-18T08:05:00Z", actor: { login: "dev" }, pull_requests: [] }] });
   if (method === "GET" && path === "/deployments") return json(200, gh.deployments.map((d) => ({ id: d.id, sha: d.sha, ref: d.sha, environment: d.environment, created_at: "2026-12-18T08:06:00Z", creator: { login: "vercel[bot]" } })));
@@ -50,6 +62,7 @@ setGitHubFetchForTest(async (url, init) => {
   }
   if (method === "POST" && path === "/merges") {
     gh.refs.staging = SHA.merged;
+    gh.stagingHeads.push(SHA.merged);
     return json(201, { sha: SHA.merged });
   }
   if (method === "GET" && path === "/git/ref/heads/main") return json(200, { object: { sha: gh.refs.main } });
@@ -102,7 +115,8 @@ describe("Release pipeline: Development -> Testing -> Live", () => {
     gh.deployments.push(
       { id: 1, sha: SHA.live, environment: "Production", state: "success", url: "https://app.example" },
       { id: 2, sha: SHA.testing, environment: "Preview", state: "success", url: "https://app-git-staging.example" },
-      { id: 3, sha: SHA.feature, environment: "Preview", state: "success", url: "https://app-git-feature.example" }
+      { id: 3, sha: SHA.feature, environment: "Preview", state: "success", url: "https://app-git-feature.example" },
+      { id: 40, sha: SHA.older, environment: "Preview", state: "success", url: "https://app-old-preview.example" }
     );
   });
 
@@ -117,7 +131,23 @@ describe("Release pipeline: Development -> Testing -> Live", () => {
 
   it("sync maps Vercel deployments to Live / Testing / Development", async () => {
     const res = await syncFromGitHub(dev, { force: true });
-    expect(res).toMatchObject({ skipped: false, runs: 1, deployments: 3 });
+    expect(res).toMatchObject({ skipped: false, runs: 1, deployments: 4 });
+    // In staging's history but never its head: a development preview, not a Testing deploy.
+    const older = await withSystemTx((tx) =>
+      tx.query<{ environment: string }>("SELECT environment FROM devops.deployments WHERE commit_sha = $1", [SHA.older])
+    );
+    expect(older.rows.map((r) => r.environment)).toEqual(["development"]);
+
+    // A row an older sync labelled Testing is corrected, branch included.
+    await withSystemTx((tx) =>
+      tx.query("UPDATE devops.deployments SET environment = 'staging', branch_name = 'staging' WHERE commit_sha = $1", [SHA.older])
+    );
+    await syncFromGitHub(dev, { force: true });
+    const fixed = await withSystemTx((tx) =>
+      tx.query<{ environment: string; branch_name: string | null }>(
+        "SELECT environment, branch_name FROM devops.deployments WHERE commit_sha = $1", [SHA.older])
+    );
+    expect(fixed.rows).toEqual([{ environment: "development", branch_name: null }]);
 
     const o: any = await getPipelineOverview(dev);
     expect(o.configured).toBe(true);
