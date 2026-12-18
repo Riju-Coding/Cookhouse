@@ -102,48 +102,46 @@ export async function seedSystemPermissionSets(tx: SqlClient, roleSlugToId: Map<
   const known = await tx.query<{ key: string }>("SELECT key FROM core_iam.permissions");
   const catalog = new Set(known.rows.map((r) => r.key));
 
+  // Set-based: runs on every cold start (see ensureSystemRolesSeeded).
+  const sets = Object.entries(SYSTEM_PERMISSION_SETS);
+  await tx.query(
+    `INSERT INTO core_iam.permission_sets (id, tenant_id, slug, name, description, is_system)
+     SELECT t.id, NULL, t.slug, t.name, t.description, true
+     FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) AS t(id, slug, name, description)
+     ON CONFLICT DO NOTHING`,
+    [
+      sets.map(() => uuidv7()),
+      sets.map(([slug]) => slug),
+      sets.map(([, spec]) => spec.name),
+      sets.map(([, spec]) => spec.description),
+    ]
+  );
   const existing = await tx.query<{ id: string; slug: string }>(
     "SELECT id, slug FROM core_iam.permission_sets WHERE tenant_id IS NULL"
   );
   const setIds = new Map(existing.rows.map((r) => [r.slug, r.id]));
 
-  for (const [slug, spec] of Object.entries(SYSTEM_PERMISSION_SETS)) {
-    let setId = setIds.get(slug);
-    if (!setId) {
-      await tx.query(
-        `INSERT INTO core_iam.permission_sets (id, tenant_id, slug, name, description, is_system)
-         VALUES ($1, NULL, $2, $3, $4, true)
-         ON CONFLICT DO NOTHING`,
-        [uuidv7(), slug, spec.name, spec.description]
-      );
-      const row = await tx.query<{ id: string }>(
-        "SELECT id FROM core_iam.permission_sets WHERE tenant_id IS NULL AND slug = $1",
-        [slug]
-      );
-      setId = row.rows[0].id;
-      setIds.set(slug, setId);
-    }
-    for (const key of spec.permissions) {
-      if (!catalog.has(key)) continue;
-      await tx.query(
-        `INSERT INTO core_iam.permission_set_items (set_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-        [setId, key]
-      );
-    }
-  }
+  const items = sets.flatMap(([slug, spec]) =>
+    spec.permissions.filter((key) => catalog.has(key)).map((key) => [setIds.get(slug)!, key] as const)
+  );
+  await tx.query(
+    `INSERT INTO core_iam.permission_set_items (set_id, permission_key)
+     SELECT * FROM unnest($1::uuid[], $2::text[])
+     ON CONFLICT DO NOTHING`,
+    [items.map((i) => i[0]), items.map((i) => i[1])]
+  );
 
-  for (const [roleSlug, setSlugs] of Object.entries(SYSTEM_ROLE_PERMISSION_SETS)) {
+  const links = Object.entries(SYSTEM_ROLE_PERMISSION_SETS).flatMap(([roleSlug, setSlugs]) => {
     const roleId = roleSlugToId.get(roleSlug);
-    if (!roleId) continue;
-    for (const setSlug of setSlugs) {
-      const setId = setIds.get(setSlug);
-      if (!setId) continue;
-      await tx.query(
-        `INSERT INTO core_iam.role_permission_sets (role_id, set_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-        [roleId, setId]
-      );
-    }
-  }
+    if (!roleId) return [];
+    return setSlugs.filter((setSlug) => setIds.has(setSlug)).map((setSlug) => [roleId, setIds.get(setSlug)!] as const);
+  });
+  await tx.query(
+    `INSERT INTO core_iam.role_permission_sets (role_id, set_id)
+     SELECT * FROM unnest($1::uuid[], $2::uuid[])
+     ON CONFLICT DO NOTHING`,
+    [links.map((l) => l[0]), links.map((l) => l[1])]
+  );
 
   const fullAccessRoleId = roleSlugToId.get(FULL_ACCESS_ROLE_SLUG);
   if (fullAccessRoleId) {

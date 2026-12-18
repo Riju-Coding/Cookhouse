@@ -446,6 +446,23 @@ export async function ensureSystemRolesSeeded(): Promise<Map<string, string>> {
     // Several instances boot at once (serverless, dev workers): seed one at a time.
     await tx.query("SELECT pg_advisory_xact_lock(hashtext('inhousefm.seed_system_roles'))");
 
+    // Set-based on purpose: this runs on every cold start, and one statement per row
+    // (~350 round trips) is many seconds against a remote database.
+    const templates = Object.entries(SYSTEM_ROLE_TEMPLATES);
+    // roles_system_slug_key (0027) makes a concurrent duplicate impossible.
+    await tx.query(
+      `INSERT INTO core_iam.roles (id, tenant_id, name, slug, org_type_scope, is_system)
+       SELECT t.id, NULL, t.name, t.slug, t.org_type::core_tenancy.org_type, true
+       FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) AS t(id, name, slug, org_type)
+       ON CONFLICT (slug) WHERE tenant_id IS NULL DO NOTHING`,
+      [
+        templates.map(() => uuidv7()),
+        templates.map(([, spec]) => spec.name),
+        templates.map(([slug]) => slug),
+        templates.map(([, spec]) => spec.orgType),
+      ]
+    );
+
     const slugToId = new Map<string, string>();
     const existing = await tx.query<{ id: string; slug: string }>(
       "SELECT id, slug FROM core_iam.roles WHERE tenant_id IS NULL"
@@ -454,32 +471,15 @@ export async function ensureSystemRolesSeeded(): Promise<Map<string, string>> {
       slugToId.set(row.slug, row.id);
     }
 
-    for (const [slug, spec] of Object.entries(SYSTEM_ROLE_TEMPLATES)) {
-      let roleId = slugToId.get(slug);
-      if (!roleId) {
-        // roles_system_slug_key (0027) makes a concurrent duplicate impossible; re-read the winner.
-        await tx.query(
-          `INSERT INTO core_iam.roles (id, tenant_id, name, slug, org_type_scope, is_system)
-           VALUES ($1, NULL, $2, $3, $4, true)
-           ON CONFLICT (slug) WHERE tenant_id IS NULL DO NOTHING`,
-          [uuidv7(), spec.name, slug, spec.orgType]
-        );
-        const row = await tx.query<{ id: string }>(
-          "SELECT id FROM core_iam.roles WHERE tenant_id IS NULL AND slug = $1",
-          [slug]
-        );
-        roleId = row.rows[0].id;
-        slugToId.set(slug, roleId);
-      }
-
-      for (const permKey of spec.permissions) {
-        await tx.query(
-          `INSERT INTO core_iam.role_permissions (role_id, permission_key)
-           VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-          [roleId, permKey]
-        );
-      }
-    }
+    const pairs = templates.flatMap(([slug, spec]) =>
+      spec.permissions.map((permKey) => [slugToId.get(slug)!, permKey] as const)
+    );
+    await tx.query(
+      `INSERT INTO core_iam.role_permissions (role_id, permission_key)
+       SELECT * FROM unnest($1::uuid[], $2::text[])
+       ON CONFLICT DO NOTHING`,
+      [pairs.map((p) => p[0]), pairs.map((p) => p[1])]
+    );
 
     await seedSystemPermissionSets(tx, slugToId);
 
