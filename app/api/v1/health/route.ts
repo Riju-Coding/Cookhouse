@@ -76,6 +76,10 @@ export const GET = withApiHandler({ requireAuth: false }, async () => {
         hitSource: cacheRead.source,
         latencyMs: cacheLatencyMs,
       },
+      // Password reset emails need these; without them reset links are not sent.
+      email: env.INHOUSE_SMTP_HOST
+        ? { configured: true, login: Boolean(env.INHOUSE_SMTP_USER && env.INHOUSE_SMTP_PASS) }
+        : { configured: false, missing: ["INHOUSE_SMTP_HOST", "INHOUSE_SMTP_USER", "INHOUSE_SMTP_PASS", "INHOUSE_SMTP_FROM"] },
       missingSettings: [...missingRequired, ...missingServerless],
       uptimeSeconds: Math.round(process.uptime()),
     });

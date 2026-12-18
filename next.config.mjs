@@ -36,7 +36,7 @@ const nextConfig = {
         ],
       },
       // Sign-in pages: must never be framed (clickjacking of the password form).
-      ...["/login", "/vendor/login", "/company/login", "/register", "/inhouse-login"].map((source) => ({
+      ...["/login", "/vendor/login", "/company/login", "/register", "/inhouse-login", "/forgot-password"].map((source) => ({
         source,
         headers: [
           { key: "X-Content-Type-Options", value: "nosniff" },
@@ -45,6 +45,17 @@ const nextConfig = {
           { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
         ],
       })),
+      // The reset link carries a one-time secret in its address: never cache it or pass it on.
+      {
+        source: "/reset-password",
+        headers: [
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "Referrer-Policy", value: "no-referrer" },
+          { key: "Cache-Control", value: "no-store" },
+          { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
+        ],
+      },
     ];
   },
 }

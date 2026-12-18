@@ -187,13 +187,17 @@ export async function grantOrgMembership(
 async function checkAndRecordLoginRateLimit(identifier: string, ipAddress: string): Promise<string> {
   const idHash = sha256Hex(identifier.toLowerCase());
   const recentFailures = await withSystemTx(async (tx) => {
+    // Failures from before the latest password change (e.g. a reset by email) no longer count.
     const res = await tx.query<{ cnt: string }>(
       `SELECT COUNT(*)::text AS cnt
        FROM core_iam.login_attempts
        WHERE identifier_hash = $1
          AND succeeded = false
-         AND attempted_at > now() - interval '15 minutes'`,
-      [idHash]
+         AND attempted_at > now() - interval '15 minutes'
+         AND attempted_at > COALESCE(
+               (SELECT max(password_changed_at) FROM core_iam.users WHERE lower(email) = lower($2)),
+               '-infinity'::timestamptz)`,
+      [idHash, identifier]
     );
     return Number(res.rows[0]?.cnt ?? "0");
   });

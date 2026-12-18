@@ -46,7 +46,16 @@ const EnvSchema = z.object({
   INHOUSE_S3_SECRET_KEY: z.string().optional(),
   INHOUSE_SMTP_HOST: z.string().optional(),
   INHOUSE_SMTP_PORT: z.coerce.number().int().positive().default(1025),
-  INHOUSE_SMTP_FROM: z.string().email().default("no-reply@inhousefm.local"),
+  // Login for the mail server (e.g. Gmail: the address and an app password).
+  INHOUSE_SMTP_USER: z.string().optional(),
+  INHOUSE_SMTP_PASS: z.string().optional(),
+  // "Name <address>" or a bare address.
+  INHOUSE_SMTP_FROM: z
+    .string()
+    .refine((v) => /^[^<>@\s]+@[^<>@\s]+$/.test(v) || /^[^<>]*<[^<>@\s]+@[^<>@\s]+>$/.test(v), "Use name@domain or Name <name@domain>")
+    .default("no-reply@inhousefm.local"),
+  // Public address of this app for links in emails. Optional on Vercel (derived from the deployment).
+  INHOUSE_APP_URL: z.string().url().optional(),
 });
 
 export type AppEnv = z.infer<typeof EnvSchema>;
