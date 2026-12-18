@@ -173,9 +173,27 @@ export async function syncFromGitHub(ctx: TenantContext, opts: { force?: boolean
     })
   );
 
-  const testingShas = new Set(
-    (commitLists.find((c) => c.branch === TESTING_BRANCH)?.commits ?? []).map((c: any) => c.sha as string)
-  );
+  // Vercel's GitHub deployments carry only a commit, not the branch. A preview counts as a
+  // Testing deploy only if the testing branch actually pointed at that commit: its current
+  // head plus every head in the branch's push history. Being somewhere in its history is not
+  // enough: older commits of a branch sent to testing were previews of that branch.
+  const testingShas = new Set<string>();
+  const testingHead = branches.find((b) => b.name === TESTING_BRANCH)?.commit?.sha as string | undefined;
+  if (testingHead) testingShas.add(testingHead);
+  if (testingHead) {
+    try {
+      const activity = await gh<any[]>(
+        cfg,
+        "GET",
+        `${repoPath(cfg)}/activity?ref=${encodeURIComponent(`refs/heads/${TESTING_BRANCH}`)}&per_page=100`
+      );
+      for (const a of activity ?? []) {
+        if (typeof a?.after === "string" && !/^0+$/.test(a.after)) testingShas.add(a.after);
+      }
+    } catch {
+      // Older GitHub Enterprise has no activity API: the current head alone is still right.
+    }
+  }
 
   // 2. Write everything in one transaction.
   return withTenantTx(ctx, async (tx) => {
@@ -248,7 +266,9 @@ export async function syncFromGitHub(ctx: TenantContext, opts: { force?: boolean
          VALUES ($1, $2, $3, $4, $5, $6, 'github', $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (tenant_id, repo_id, external_id) WHERE external_id IS NOT NULL DO UPDATE SET
            environment = EXCLUDED.environment, deploy_status = EXCLUDED.deploy_status,
-           branch_name = COALESCE(EXCLUDED.branch_name, devops.deployments.branch_name),
+           branch_name = CASE WHEN EXCLUDED.environment = devops.deployments.environment
+                              THEN COALESCE(EXCLUDED.branch_name, devops.deployments.branch_name)
+                              ELSE EXCLUDED.branch_name END,
            environment_url = EXCLUDED.environment_url, log_url = EXCLUDED.log_url, deployed_at = EXCLUDED.deployed_at`,
         [
           uuidv7(),
