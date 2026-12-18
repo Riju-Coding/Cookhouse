@@ -584,14 +584,42 @@ export async function startTestingRound(
   if (title.length < 3) throw new ValidationError("Give the release a short title (what changed).");
   const required = Math.min(10, Math.max(1, Math.round(input.requiredSignoffs ?? 1)));
 
+  // Read Vercel's latest state first, then make sure Testing already runs what the testing
+  // branch points at now. Right after "Send to testing" it still runs the previous build,
+  // and a round started then would freeze (and later ship) that older commit.
+  await syncFromGitHub(ctx, { force: true });
+  const cfgForHead = await requireGitHubConfig(ctx);
+  const testingHead = (await gh<any>(cfgForHead, "GET", `${repoPath(cfgForHead)}/branches/${encodeURIComponent(TESTING_BRANCH)}`))
+    ?.commit?.sha as string | undefined;
+
   return withTenantTx(ctx, async (tx) => {
     const cfg = await loadGitHubConfig(tx);
     if (!cfg) throw new ValidationError("Connect GitHub first.");
+    if (testingHead) {
+      const building = (
+        await tx.query<{ deploy_status: string }>(
+          `SELECT deploy_status FROM devops.deployments
+           WHERE environment = 'staging' AND source = 'github' AND commit_sha = $1
+           ORDER BY created_at DESC LIMIT 1`,
+          [testingHead]
+        )
+      ).rows[0];
+      if (building?.deploy_status !== "DEPLOYED") {
+        throw new ConflictError(
+          building?.deploy_status === "FAILED"
+            ? `The Testing deploy of ${testingHead.slice(0, 7)} failed on Vercel. Fix it and send the branch again.`
+            : `Testing is still deploying ${testingHead.slice(0, 7)}. Wait for Vercel to finish (2-3 minutes), then start the round.`,
+          "TESTING_NOT_READY"
+        );
+      }
+    }
     const testing = (
       await tx.query<{ id: string; commit_sha: string; environment_url: string | null }>(
         `SELECT id, commit_sha, environment_url FROM devops.deployments
          WHERE environment = 'staging' AND source = 'github' AND deploy_status = 'DEPLOYED'
-         ORDER BY created_at DESC LIMIT 1`
+           AND ($1::text IS NULL OR commit_sha = $1)
+         ORDER BY created_at DESC LIMIT 1`,
+        [testingHead ?? null]
       )
     ).rows[0];
     if (!testing) {

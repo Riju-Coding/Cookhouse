@@ -2,6 +2,7 @@
 
 import type React from "react"
 import { useState } from "react"
+import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -48,7 +49,7 @@ function PasswordInput({
   )
 }
 
-export function LoginForm() {
+export function LoginForm({ notice }: { notice?: "password-reset" } = {}) {
   const [step, setStep] = useState<Step>("credentials")
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
@@ -149,9 +150,20 @@ export function LoginForm() {
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="password">Password</Label>
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="password">Password</Label>
+                  <Link href="/forgot-password" className="text-xs text-gray-500 hover:text-gray-800 hover:underline">
+                    Forgot password?
+                  </Link>
+                </div>
                 <PasswordInput id="password" value={password} onChange={setPassword} autoComplete="current-password" />
               </div>
+              {notice === "password-reset" && !error && (
+                <Alert>
+                  <KeyRound className="h-4 w-4" />
+                  <AlertDescription>Your password was changed. Sign in with the new one.</AlertDescription>
+                </Alert>
+              )}
               {error && (
                 <Alert variant="destructive">
                   <AlertDescription>{error}</AlertDescription>

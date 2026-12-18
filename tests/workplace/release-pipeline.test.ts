@@ -41,6 +41,11 @@ setGitHubFetchForTest(async (url, init) => {
   const body = init.body ? JSON.parse(String(init.body)) : undefined;
   gh.calls.push({ method, path, body });
   if (method === "GET" && path === "/branches") return json(200, Object.entries(gh.refs).map(([name, sha]) => ({ name, commit: { sha } })));
+  const br = path.match(/^\/branches\/(.+)$/);
+  if (method === "GET" && br) {
+    const name = decodeURIComponent(br[1]);
+    return gh.refs[name] ? json(200, { name, commit: { sha: gh.refs[name] } }) : json(404, { message: "Branch not found" });
+  }
   if (method === "GET" && path === "/commits") {
     const branch = u.searchParams.get("sha")!;
     const list = [commit(gh.refs[branch], `head of ${branch}`)];
@@ -167,6 +172,13 @@ describe("Release pipeline: Development -> Testing -> Live", () => {
     const res = await sendBranchToTesting(dev, { branch: "feature/menu" });
     expect(res).toEqual({ merged: true, mergeCommitSha: SHA.merged });
     expect(gh.calls.at(-1)).toMatchObject({ method: "POST", path: "/merges", body: { base: "staging", head: "feature/menu" } });
+
+    // Vercel has not deployed the merge yet: a round now would freeze the previous build.
+    await expect(startTestingRound(dev, { title: "Too early" })).rejects.toThrow(/still deploying ddddddd/);
+    gh.deployments.unshift({ id: 50, sha: SHA.merged, environment: "Preview", state: "in_progress", url: "https://app-merge.example" });
+    await expect(startTestingRound(dev, { title: "Too early" })).rejects.toThrow(/still deploying/);
+    gh.deployments.shift();
+
     gh.refs.staging = SHA.testing; // keep the rest of the scenario on the deployed testing commit
   });
 

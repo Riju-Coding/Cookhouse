@@ -1,5 +1,4 @@
-import nodemailer from "nodemailer";
-import { getEnv } from "@/src/core/config/env";
+import { sendMail } from "@/src/core/notify/mail.service";
 import { withTenantTx } from "@/src/core/db/tenant-tx";
 import type { SqlClient, TenantContext } from "@/src/core/db/types";
 import { uuidv7 } from "@/src/core/security/crypto";
@@ -59,18 +58,11 @@ export async function listMyNotifications(ctx: TenantContext, limit = 30) {
   });
 }
 
-export async function sendSmtpEmail(to: string, subject: string, html: string): Promise<void> {
-  const env = getEnv();
-  if (!env.INHOUSE_SMTP_HOST) return;
-  const transport = nodemailer.createTransport({
-    host: env.INHOUSE_SMTP_HOST,
-    port: env.INHOUSE_SMTP_PORT,
-    secure: env.INHOUSE_SMTP_PORT === 465,
-  });
-  await transport.sendMail({
-    from: env.INHOUSE_SMTP_FROM,
-    to,
-    subject,
-    html,
-  });
+/**
+ * Sends one notification email through the platform mail system (Mail Servers page).
+ * Returns true when it was sent; the delivery log has the details either way.
+ */
+export async function sendSmtpEmail(to: string, subject: string, html: string, text?: string): Promise<boolean> {
+  const result = await sendMail({ to, subject, html, text, purpose: "notification" });
+  return result.status === "SENT";
 }
