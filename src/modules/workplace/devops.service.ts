@@ -90,13 +90,17 @@ export async function registerRepository(
 ) {
   authorize(ctx, "devops.deploy:request", { tenantId: ctx.tenantId });
   return withTenantTx(ctx, async (tx) => {
-    const id = uuidv7();
-    await tx.query(
+    // Registering the same repo again re-points it at the given integration (e.g. a new token)
+    // instead of failing on the unique key.
+    const res = await tx.query<{ id: string }>(
       `INSERT INTO devops.repositories (id, tenant_id, integration_id, provider, repo_full_name, default_branch)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [id, ctx.tenantId, input.integrationId, input.provider, input.repoFullName, input.defaultBranch ?? "main"]
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (tenant_id, provider, repo_full_name)
+       DO UPDATE SET integration_id = EXCLUDED.integration_id, default_branch = EXCLUDED.default_branch
+       RETURNING id`,
+      [uuidv7(), ctx.tenantId, input.integrationId, input.provider, input.repoFullName, input.defaultBranch ?? "main"]
     );
-    return { id, ...input };
+    return { id: res.rows[0].id, ...input };
   });
 }
 
