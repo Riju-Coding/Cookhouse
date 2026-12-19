@@ -22,6 +22,8 @@ const EnvSchema = z.object({
   // Service account key JSON (one line) with the Cloud SQL Client role; omit to use ADC.
   INHOUSE_CLOUDSQL_CREDENTIALS_JSON: z.string().optional(),
   REDIS_URL: z.string().optional(),
+  // Vercel sends "Authorization: Bearer <CRON_SECRET>" to cron routes; unset = cron routes refuse.
+  CRON_SECRET: z.string().optional(),
   ATTENDANCE_SMTP_PASS: z.string().optional(),
   NEXT_PUBLIC_DISABLE_FIRESTORE_MIRROR: z
     .string()

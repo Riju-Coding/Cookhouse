@@ -39,6 +39,7 @@ import { StockIngredientPicker } from "@/components/admin/stock-ingredient-picke
 import { DispatchVarianceTab } from "@/components/admin/stock-dispatch-variance-tab"
 import { StockItemTrailDialog } from "@/components/admin/stock-item-trail-dialog"
 import { StockChangeReview } from "@/components/admin/stock-change-review"
+import { StockDailyCardDialog } from "@/components/admin/stock-daily-card-dialog"
 import { StockLedgerDrilldownRow, type DrilldownSection } from "@/components/admin/stock-ledger-drilldown"
 import { StockEntryEditRow, type StockEditMode } from "@/components/admin/stock-entry-editor"
 import {
@@ -88,6 +89,7 @@ import {
   IndianRupee,
   Layers,
   Loader2,
+  Mail,
   Package,
   Pencil,
   Plus,
@@ -142,6 +144,8 @@ export function StockManagementWorkspace() {
       manageDepartments: hasPermission("stock.department:manage"),
       importWorkbook: hasPermission("stock.import:run"),
       exportReports: hasPermission("stock.report:export"),
+      viewLedger: hasPermission("stock.ledger:view"),
+      sendStockCard: hasPermission("stock.report:export") || hasPermission("stock.change:approve"),
     }),
     [hasPermission]
   )
@@ -203,6 +207,7 @@ export function StockManagementWorkspace() {
   const [exporting, setExporting] = useState(false)
   const [exportingTemplate, setExportingTemplate] = useState(false)
   const [exportingDateWise, setExportingDateWise] = useState(false)
+  const [stockCardOpen, setStockCardOpen] = useState(false)
   const [carryingForward, setCarryingForward] = useState(false)
   const [carryForwardModalOpen, setCarryForwardModalOpen] = useState(false)
   const [carryIncludeZeros, setCarryIncludeZeros] = useState(false)
@@ -1455,6 +1460,10 @@ export function StockManagementWorkspace() {
           </Button>
             </>
           )}
+          <Button variant="outline" size="sm" onClick={() => setStockCardOpen(true)}>
+            <Mail className="h-4 w-4 mr-1.5 text-emerald-700" />
+            Daily Stock Card
+          </Button>
           {can.exportReports && (
             <Button size="sm" onClick={handleExportExcel} disabled={exporting} className="bg-emerald-700 hover:bg-emerald-800 text-white">
               {exporting ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Download className="h-4 w-4 mr-1.5" />}
@@ -3319,6 +3328,13 @@ export function StockManagementWorkspace() {
         userEmail={userProfile?.email}
         onImported={() => loadAll(true)}
         onDownloadTemplate={handleDownloadMultiDateTemplate}
+      />
+      <StockDailyCardDialog
+        open={stockCardOpen}
+        onOpenChange={setStockCardOpen}
+        defaultDate={toDate}
+        canSend={can.sendStockCard}
+        canSeeAmounts={can.viewLedger}
       />
 
       {/* ─── Carry Forward Closing Confirmation Dialog ──────────────────────── */}

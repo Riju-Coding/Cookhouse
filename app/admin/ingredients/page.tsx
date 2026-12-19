@@ -293,6 +293,7 @@ export default function IngredientsPage() {
   const [sheetItems] = useState<SheetRateItem[]>(NOV_2026_SHEET_ITEMS)
   const [mappings, setMappings] = useState<Record<string, SheetItemMapping>>({})
   const [mappingsLoading, setMappingsLoading] = useState(true)
+  const [stockNameLinks, setStockNameLinks] = useState<Array<{ key: string; name: string; masterId: string }>>([])
   const [isSavingMappings, setIsSavingMappings] = useState(false)
 
   // Migration Filters & Controls (Default view is Pending/Unmatched)
@@ -383,6 +384,13 @@ export default function IngredientsPage() {
         )
         if (sqlRes?.mappings && Object.keys(sqlRes.mappings).length > 0) {
           firestoreLoaded = sqlRes.mappings
+          // Stock Excel names (keys stock__*) live in the same table but are not rate-sheet items:
+          // keep them out of the sheet list (and out of rate apply), show them read-only in the hub.
+          setStockNameLinks(
+            Object.entries(sqlRes.mappings)
+              .filter(([key, m]) => key.startsWith("stock__") && m?.status === "MATCHED" && m.masterId)
+              .map(([key, m]) => ({ key, name: String(m.sheetItemName || key.slice(7)), masterId: String(m.masterId) }))
+          )
         } else {
           const settingsDoc = doc(db, "settings", "nov_2026_rate_mappings")
           const snap = await getDoc(settingsDoc)
@@ -2622,6 +2630,7 @@ export default function IngredientsPage() {
             getMasterSupplierName={getMasterSupplierName}
             onLinkStoreItemToMaster={handleLinkStoreItemToMaster}
             onUnlinkStoreItem={handleUnlinkStoreItemFromMaster}
+            stockNameLinks={stockNameLinks}
           />
         </TabsContent>
       </Tabs>
