@@ -96,6 +96,8 @@ export interface GeneratedStockCard {
   fileName: string;
   title: string;
   totals: StockCardTotals;
+  /** Days covered: more than 1 means the workbook has a Summary sheet plus one sheet per day. */
+  days?: number;
 }
 
 async function generate(req: StockCardRequest, generatedBy?: string): Promise<GeneratedStockCard> {
@@ -118,7 +120,7 @@ async function generate(req: StockCardRequest, generatedBy?: string): Promise<Ge
     generatedAt: new Date(),
     generatedBy,
   });
-  return { buffer, fileName: stockCardFileName(model), title: stockCardTitle(model), totals: stockCardTotals(model) };
+  return { buffer, fileName: stockCardFileName(model), title: stockCardTitle(model), totals: stockCardTotals(model), days: model.days?.length || 1 };
 }
 
 function callerLabel(caller: LegacyCallerContext): string {
@@ -158,15 +160,17 @@ function cardEmail(card: GeneratedStockCard, mode: StockCardMode, note: string |
         `<tr><td style="padding:4px 12px 4px 0;color:#475569">${escapeHtml(k)}</td><td style="padding:4px 0;font-weight:600">${escapeHtml(v)}</td></tr>`
     )
     .join("");
+  const sheetsLine =
+    (card.days || 1) > 1 ? ` The Summary sheet covers the whole range, followed by one sheet for each of the ${card.days} days.` : "";
   const noteHtml = note ? `<p style="margin:12px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #1e3a5f">${escapeHtml(note)}</p>` : "";
   const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#0f172a">
 <h2 style="margin:0 0 4px;font-size:18px">Daily Stock Card · ${escapeHtml(card.title)}</h2>
-<p style="margin:0 0 12px;color:#475569">The full card is attached as Excel: opening, purchase, consumption by kitchen meal, department and sister concern, and closing.</p>
+<p style="margin:0 0 12px;color:#475569">The full card is attached as Excel: opening, purchase, consumption by kitchen meal, department and sister concern, and closing.${escapeHtml(sheetsLine)}</p>
 ${noteHtml}<table style="border-collapse:collapse;font-size:14px">${table}</table>
 <p style="margin:16px 0 0;font-size:12px;color:#64748b">Sent by ${escapeHtml(sender)} from INhouseFM Stock Management.</p></div>`;
   const text = [
     `Daily Stock Card · ${card.title}`,
-    "The full card is attached as Excel.",
+    `The full card is attached as Excel.${sheetsLine}`,
     note ? `\nNote: ${note}\n` : "",
     ...rows.map(([k, v]) => `${k}: ${v}`),
     `\nSent by ${sender} from INhouseFM Stock Management.`,

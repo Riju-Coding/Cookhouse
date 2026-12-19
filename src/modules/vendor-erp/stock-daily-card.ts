@@ -72,6 +72,8 @@ export interface StockCardModel {
   toDate: string;
   destinations: StockCardDestination[];
   rows: StockCardRow[];
+  /** For a range: one card per day, in date order, with the range's columns. */
+  days?: StockCardModel[];
 }
 
 const GROUP_LABEL: Record<StockCardDestinationGroup, string> = {
@@ -120,6 +122,20 @@ function dayBefore(iso: string): string {
   const [y, m, d] = iso.split("-").map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d - 1));
   return dt.toISOString().slice(0, 10);
+}
+
+function dayAfter(iso: string): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+}
+
+/** Excel sheet name for one day, e.g. "10 Dec Thu". */
+export function stockCardDaySheetName(iso: string): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const day = dt.toLocaleDateString("en-IN", { day: "2-digit", month: "short", timeZone: "UTC" });
+  const wd = dt.toLocaleDateString("en-IN", { weekday: "short", timeZone: "UTC" });
+  return `${day} ${wd}`.replace(/[\\/?*:[\]]/g, "").slice(0, 31);
 }
 
 function stampToDay(v: unknown): string {
@@ -367,7 +383,16 @@ export function buildStockCardModel(input: StockCardInput): StockCardModel {
     return ga - gb || oa - ob || la.localeCompare(lb);
   });
 
-  return { fromDate, toDate, destinations: sortedDest, rows };
+  const model: StockCardModel = { fromDate, toDate, destinations: sortedDest, rows };
+  if (fromDate < toDate) {
+    model.days = [];
+    for (let d = fromDate; d <= toDate; d = dayAfter(d)) {
+      const day = buildStockCardModel({ ...input, fromDate: d, toDate: d });
+      // Same columns on every day sheet as on the summary, so they line up.
+      model.days.push({ ...day, destinations: sortedDest });
+    }
+  }
+  return model;
 }
 
 export function stockCardTitle(model: Pick<StockCardModel, "fromDate" | "toDate">): string {
@@ -436,15 +461,34 @@ interface ValueCol {
   value: (r: StockCardRow) => number;
 }
 
+type StockCardMeta = { organisation?: string; generatedAt?: Date; generatedBy?: string };
+
 export async function buildStockCardWorkbook(
   model: StockCardModel,
   mode: StockCardMode,
-  meta: { organisation?: string; generatedAt?: Date; generatedBy?: string } = {}
+  meta: StockCardMeta = {}
 ): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = meta.generatedBy || "INhouseFM";
   wb.created = meta.generatedAt || new Date();
-  const ws = wb.addWorksheet("Stock card", {
+  const days = model.days || [];
+  writeCardSheet(wb, model, mode, meta, days.length ? "Summary" : "Stock card", days.length ? "Summary" : "");
+  for (const day of days) writeCardSheet(wb, day, mode, meta, stockCardDaySheetName(day.fromDate), "");
+  writeNotesSheet(wb, model, mode);
+
+  const out = await wb.xlsx.writeBuffer();
+  return Buffer.from(out as ArrayBuffer);
+}
+
+function writeCardSheet(
+  wb: ExcelJS.Workbook,
+  model: StockCardModel,
+  mode: StockCardMode,
+  meta: StockCardMeta,
+  sheetName: string,
+  heading: string
+): void {
+  const ws = wb.addWorksheet(sheetName, {
     views: [{ state: "frozen", xSplit: 2, ySplit: mode === "both" ? 5 : 4 }],
     pageSetup: { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
   });
@@ -471,7 +515,7 @@ export async function buildStockCardWorkbook(
   // Row 1: merged heading (the day, or the range). Row 2: what the numbers are.
   ws.mergeCells(1, 1, 1, totalCols);
   const title = ws.getCell(1, 1);
-  title.value = `${meta.organisation ? `${meta.organisation} · ` : ""}Daily Stock Card · ${stockCardTitle(model)}`;
+  title.value = `${meta.organisation ? `${meta.organisation} · ` : ""}Daily Stock Card · ${stockCardTitle(model)}${heading ? ` · ${heading}` : ""}`;
   title.font = { bold: true, size: 14, color: { argb: "FFFFFFFF" } };
   title.alignment = { horizontal: "center", vertical: "middle" };
   title.fill = { type: "pattern", pattern: "solid", fgColor: { argb: HEAD_FILL } };
@@ -618,7 +662,9 @@ export async function buildStockCardWorkbook(
     ws.getColumn(firstValueCol + cols.length + 1).width = 58;
   }
   ws.autoFilter = { from: { row: lastHeader, column: 1 }, to: { row: lastHeader, column: totalCols } };
+}
 
+function writeNotesSheet(wb: ExcelJS.Workbook, model: StockCardModel, mode: StockCardMode): void {
   // Notes sheet: how to read the card.
   const notes = wb.addWorksheet("Notes");
   const t = stockCardTotals(model);
@@ -631,6 +677,12 @@ export async function buildStockCardWorkbook(
     ["Rate", "Software rate from Ingredients → date-wise rate, converted to the stock unit using the pack size."],
     ["Rate source", "The period that rate is valid for (from date – next rate date, or till now) and when it was last changed. Orange = not a software rate, or units need checking."],
   ];
+  if (model.days?.length) {
+    lines.push(
+      ["Sheets", `Summary = the whole range (opening of the first day, closing of the last day). Then one sheet per day, ${model.days.length} in all, in the same layout.`],
+      ["Day sheet rates", "Each day sheet uses the rate in force on that day; the Summary uses the rate in force on the last day."]
+    );
+  }
   if (mode !== "qty") {
     lines.push(
       ["Opening value (₹)", t.openingAmount],
@@ -647,7 +699,4 @@ export async function buildStockCardWorkbook(
   });
   notes.getColumn(1).width = 34;
   notes.getColumn(2).width = 110;
-
-  const out = await wb.xlsx.writeBuffer();
-  return Buffer.from(out as ArrayBuffer);
 }

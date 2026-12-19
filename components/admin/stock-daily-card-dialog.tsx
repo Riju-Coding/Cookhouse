@@ -209,7 +209,7 @@ export function StockDailyCardDialog({
                 </>
               )}
               <span className="text-xs text-slate-500">
-                {rangeMode ? "Heading shows the range; up to 31 days." : "Heading shows this day."}
+                {rangeMode ? "Summary sheet for the range, then one sheet per day; up to 31 days." : "Heading shows this day."}
               </span>
             </div>
             {dateError && <p className="text-xs text-red-600">{dateError}</p>}

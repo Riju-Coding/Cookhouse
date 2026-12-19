@@ -169,6 +169,35 @@ describe("stock daily card: workbook", () => {
     expect(headers).not.toContain("Rate source");
     expect(ws.rowCount).toBe(4 + model.rows.length);
   });
+
+  it("a range gets a Summary sheet plus one sheet per day in the same layout", async () => {
+    const model = buildStockCardModel({ ...base, fromDate: "2026-12-10", toDate: "2026-12-11" });
+    expect(model.days?.map((d) => d.fromDate)).toEqual(["2026-12-10", "2026-12-11"]);
+    // Day 2 opens with day 1's closing.
+    const p1 = model.days![0].rows.find((r) => r.ingredientId === "paneer")!;
+    const p2 = model.days![1].rows.find((r) => r.ingredientId === "paneer")!;
+    expect(p2.openingQty).toBe(p1.closingQty);
+    expect(p2.out["client:sbi"]).toBe(5);
+
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load((await buildStockCardWorkbook(model, "both")) as any);
+    expect(wb.worksheets.map((w) => w.name)).toEqual(["Summary", "10 Dec Thu", "11 Dec Fri", "Notes"]);
+    const summary = wb.getWorksheet("Summary")!;
+    const day1 = wb.getWorksheet("10 Dec Thu")!;
+    expect(String(summary.getCell("A1").value)).toContain("10 Dec 2026 to 11 Dec 2026 · Summary");
+    expect(String(day1.getCell("A1").value)).toContain("10 Dec 2026 (Thursday)");
+    // Same columns on every sheet, even where a destination had nothing that day.
+    expect(day1.getRow(4).values).toEqual(summary.getRow(4).values);
+    expect(day1.getRow(4).values as any[]).toContain("SBI");
+  });
+
+  it("a single day has no day sheets", async () => {
+    const model = buildStockCardModel({ ...base, fromDate: "2026-12-10", toDate: "2026-12-10" });
+    expect(model.days).toBeUndefined();
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load((await buildStockCardWorkbook(model, "qty")) as any);
+    expect(wb.worksheets.map((w) => w.name)).toEqual(["Stock card", "Notes"]);
+  });
 });
 
 describe("stock daily card: input checks", () => {
