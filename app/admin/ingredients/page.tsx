@@ -62,6 +62,7 @@ import {
 } from "lucide-react"
 import { IngredientsForm } from "@/components/admin/ingredients-form"
 import { IngredientsThreeWayLinkup } from "@/components/admin/ingredients-three-way-linkup"
+import { StockSheetNamesTab } from "@/components/admin/stock-sheet-names-tab"
 import {
   ingredientsService,
   templatesService,
@@ -210,7 +211,7 @@ const findBestMatch = (
 
 export default function IngredientsPage() {
   // Navigation Tabs: "master" (Ingredients Master), "migration" (1 Nov Rate Migration), "linkup3way" (3-Way Linkup)
-  const [activeTab, setActiveTab] = useState<"master" | "migration" | "linkup3way">("master")
+  const [activeTab, setActiveTab] = useState<"master" | "migration" | "linkup3way" | "stocknames">("master")
 
   const [ingredients, setIngredients] = useState<Ingredient[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
@@ -294,6 +295,7 @@ export default function IngredientsPage() {
   const [mappings, setMappings] = useState<Record<string, SheetItemMapping>>({})
   const [mappingsLoading, setMappingsLoading] = useState(true)
   const [stockNameLinks, setStockNameLinks] = useState<Array<{ key: string; name: string; masterId: string }>>([])
+  const [pendingStockNames, setPendingStockNames] = useState<number | null>(null)
   const [isSavingMappings, setIsSavingMappings] = useState(false)
 
   // Migration Filters & Controls (Default view is Pending/Unmatched)
@@ -1711,7 +1713,7 @@ export default function IngredientsPage() {
       {/* ─── Top Level Tab Navigation ────────────────────────────────────────── */}
       <Tabs
         value={activeTab}
-        onValueChange={(val) => setActiveTab(val as "master" | "migration" | "linkup3way")}
+        onValueChange={(val) => setActiveTab(val as "master" | "migration" | "linkup3way" | "stocknames")}
         className="space-y-6"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b pb-4">
@@ -1727,7 +1729,7 @@ export default function IngredientsPage() {
             </p>
           </div>
 
-          <TabsList className="grid w-full sm:w-auto grid-cols-3 h-11 p-1 bg-slate-100 rounded-lg">
+          <TabsList className="grid w-full sm:w-auto grid-cols-2 sm:grid-cols-4 h-auto sm:h-11 p-1 bg-slate-100 rounded-lg">
             <TabsTrigger
               value="master"
               className="text-xs sm:text-sm font-semibold flex items-center gap-2 data-[state=active]:bg-white data-[state=active]:text-slate-900 shadow-2xs"
@@ -1760,6 +1762,16 @@ export default function IngredientsPage() {
             >
               <Link2 className="h-4 w-4 text-indigo-600" />
               <span>3-Way Data Linkup</span>
+            </TabsTrigger>
+            <TabsTrigger
+              value="stocknames"
+              className="text-xs sm:text-sm font-semibold flex items-center gap-2 data-[state=active]:bg-white data-[state=active]:text-indigo-800 shadow-2xs"
+            >
+              <Link2 className="h-4 w-4 text-amber-600" />
+              <span>Stock Sheet Names</span>
+              {pendingStockNames ? (
+                <Badge className="bg-amber-500 hover:bg-amber-600 text-white text-[11px] px-2 py-0.5 ml-1">{pendingStockNames} to link</Badge>
+              ) : null}
             </TabsTrigger>
           </TabsList>
         </div>
@@ -2631,6 +2643,15 @@ export default function IngredientsPage() {
             onLinkStoreItemToMaster={handleLinkStoreItemToMaster}
             onUnlinkStoreItem={handleUnlinkStoreItemFromMaster}
             stockNameLinks={stockNameLinks}
+          />
+        </TabsContent>
+
+        {/* Stock sheet names not yet linked to a main ingredient (ENG-0023) */}
+        <TabsContent value="stocknames" className="space-y-6 mt-0" forceMount hidden={activeTab !== "stocknames"}>
+          <StockSheetNamesTab
+            isActive={activeTab === "stocknames"}
+            ingredients={ingredients}
+            onPendingCount={setPendingStockNames}
           />
         </TabsContent>
       </Tabs>
