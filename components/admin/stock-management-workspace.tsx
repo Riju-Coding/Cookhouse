@@ -1183,6 +1183,29 @@ export function StockManagementWorkspace() {
     }
   }
 
+  // Collections every stock entry form on this page picks from (same as Record Issue / Purchase).
+  const entryRefs: StockEntryRefs = useMemo(
+    () => ({
+      ingredientsById,
+      services: dataset.services,
+      subServices: dataset.subServices,
+      departments: dataset.departments,
+      companies: dataset.companies,
+      buildings: dataset.buildings,
+      suppliers: dataset.suppliers,
+      knownSuppliers: [
+        ...new Set(
+          [...dataset.suppliers.map((x) => x.name), ...dataset.purchases.map((x) => x.supplierName || "")]
+            .map((x) => x.trim())
+            .filter(Boolean)
+        ),
+      ].sort(),
+      isApprover: Boolean(reviewSummary?.isApprover),
+      userLabel: userProfile?.email || userProfile?.name || "stock-manager",
+    }),
+    [ingredientsById, dataset, reviewSummary?.isApprover, userProfile?.email, userProfile?.name]
+  )
+
   if (loading) {
     return (
       <div className="space-y-5 max-w-[1600px] mx-auto pb-12 animate-in fade-in duration-300">
@@ -1267,29 +1290,6 @@ export function StockManagementWorkspace() {
       </div>
     )
   }
-
-  // Collections every stock entry form on this page picks from (same as Record Issue / Purchase).
-  const entryRefs: StockEntryRefs = useMemo(
-    () => ({
-      ingredientsById,
-      services: dataset.services,
-      subServices: dataset.subServices,
-      departments: dataset.departments,
-      companies: dataset.companies,
-      buildings: dataset.buildings,
-      suppliers: dataset.suppliers,
-      knownSuppliers: [
-        ...new Set(
-          [...dataset.suppliers.map((x) => x.name), ...dataset.purchases.map((x) => x.supplierName || "")]
-            .map((x) => x.trim())
-            .filter(Boolean)
-        ),
-      ].sort(),
-      isApprover: Boolean(reviewSummary?.isApprover),
-      userLabel: userProfile?.email || userProfile?.name || "stock-manager",
-    }),
-    [ingredientsById, dataset, reviewSummary?.isApprover, userProfile?.email, userProfile?.name]
-  )
 
   const trailPermissions = {
     createPurchase: can.createPurchase,
