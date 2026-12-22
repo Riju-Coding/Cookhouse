@@ -1,4 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "crons": [{ "path": "/api/cron/stock-daily-card", "schedule": "30 2 * * *" }]
+  "crons": [
+    { "path": "/api/cron/stock-daily-card", "schedule": "30 2 * * *" },
+    { "path": "/api/cron/mail-automations", "schedule": "30 3 * * *" }
+  ]
 }

@@ -1,28 +1,7 @@
 "use client"
 
 import React, { useCallback, useEffect, useMemo, useState } from "react"
-import {
-  AlertTriangle,
-  CheckCircle2,
-  ChevronDown,
-  CircleDot,
-  ExternalLink,
-  FlaskConical,
-  GitBranch,
-  GitCommitHorizontal,
-  History,
-  Loader2,
-  PlayCircle,
-  RefreshCw,
-  Rocket,
-  RotateCcw,
-  ShieldCheck,
-  ThumbsDown,
-  ThumbsUp,
-  Undo2,
-  Workflow,
-  XCircle,
-} from "lucide-react"
+import { AlertTriangle, CheckCircle2, ChevronDown, CircleDot, ExternalLink, FlaskConical, GitBranch, GitCommitHorizontal, History, Loader2, PlayCircle, RefreshCw, Rocket, RotateCcw, ShieldCheck, ThumbsDown, ThumbsUp, Undo2, Workflow, XCircle, Mail } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -384,6 +363,14 @@ export function ReleasePipeline() {
             </div>
           ) : (
             <p className="mt-3 text-xs text-slate-500">No testing round open.</p>
+          )}
+
+          {openRelease && (
+            <Button asChild size="sm" variant="outline" className="mt-3 h-8 w-full text-xs">
+              <a href="/admin/mail-settings?compose=tester_invite">
+                <Mail className="mr-1 h-3.5 w-3.5" /> Email testers the Testing link
+              </a>
+            </Button>
           )}
 
           {can.request && testing.deployment?.deploy_status === "DEPLOYED" && (

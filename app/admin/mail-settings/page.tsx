@@ -1,12 +1,12 @@
 "use client"
 
 import { AdminLayout } from "@/components/admin/admin-layout"
-import { MailSettings } from "@/components/admin/mail-settings"
+import { MailCenter } from "@/components/admin/mail-center"
 
-export default function MailSettingsPage() {
+export default function MailCenterPage() {
   return (
     <AdminLayout>
-      <MailSettings />
+      <MailCenter />
     </AdminLayout>
   )
 }

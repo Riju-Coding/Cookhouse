@@ -38,6 +38,8 @@ export interface OutgoingMail {
   /** Send through this server instead of the default one. */
   serverId?: string;
   replyTo?: string;
+  /** Mail Center send this email belongs to (core_platform.mail_batches). */
+  batchId?: string;
 }
 
 export interface MailResult {
@@ -265,8 +267,8 @@ export async function sendMail(mail: OutgoingMail): Promise<MailResult> {
     await withSystemTx((tx) =>
       tx.query(
         `INSERT INTO core_platform.mail_deliveries (id, server_id, server_label, purpose, tenant_id, requested_by,
-           recipients, subject, attachment_names, attachment_bytes, status, provider_message_id, error, duration_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+           recipients, subject, attachment_names, attachment_bytes, status, provider_message_id, error, duration_ms, batch_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
         [
           deliveryId,
           server?.id ?? null,
@@ -282,6 +284,7 @@ export async function sendMail(mail: OutgoingMail): Promise<MailResult> {
           messageId ?? null,
           error ?? null,
           Date.now() - started,
+          mail.batchId ?? null,
         ]
       )
     );

@@ -36,7 +36,7 @@ function PasswordInput({ id, value, onChange }: { id: string; value: string; onC
   )
 }
 
-export function ResetPasswordForm({ token }: { token: string }) {
+export function ResetPasswordForm({ token, welcome = false }: { token: string; welcome?: boolean }) {
   const router = useRouter()
   const [newPassword, setNewPassword] = useState("")
   const [confirmPassword, setConfirmPassword] = useState("")
@@ -93,7 +93,7 @@ export function ResetPasswordForm({ token }: { token: string }) {
     <div className="min-h-screen flex items-center justify-center bg-gray-50 p-4">
       <Card className="w-full max-w-md">
         <CardHeader className="space-y-1">
-          <CardTitle className="text-2xl font-bold text-center">Choose a new password</CardTitle>
+          <CardTitle className="text-2xl font-bold text-center">{welcome ? "Welcome! Choose your password" : "Choose a new password"}</CardTitle>
           <CardDescription className="text-center">
             {linkInvalid ? "This link can't be used" : "You'll sign in with it next"}
           </CardDescription>
@@ -103,8 +103,9 @@ export function ResetPasswordForm({ token }: { token: string }) {
             <div className="space-y-4">
               <Alert variant="destructive">
                 <AlertDescription>
-                  This reset link is invalid, already used or expired. Links work once and only for 30 minutes,
-                  and only the newest one you asked for works.
+                  {welcome
+                    ? "This link is invalid, already used or expired. Welcome links work once, for 72 hours. Ask for a new link below with your email address."
+                    : "This reset link is invalid, already used or expired. Links work once and only for 30 minutes, and only the newest one you asked for works."}
                 </AlertDescription>
               </Alert>
               <Button asChild className="w-full">

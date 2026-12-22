@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { withTenantTx } from "@/src/core/db/tenant-tx";
+import { withSystemTx, withTenantTx } from "@/src/core/db/tenant-tx";
+import { runMailEvent } from "@/src/core/notify/mail-center.service";
 import type { OrgType, TenantContext } from "@/src/core/db/types";
 import { authorize } from "@/src/core/iam/policy";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
@@ -112,7 +113,8 @@ export async function upsertStandardEmployee(
     assertRoleMatchesOrgType(input.roleSlug, ctx.orgType);
   }
 
-  return withTenantTx(ctx, async (tx) => {
+  let newMemberUserId: string | null = null;
+  const saved = await withTenantTx(ctx, async (tx) => {
     // 1. Validate & resolve DB role inside active org_type firewall
     let resolvedRoleId: string | null = null;
     if (input.roleSlug) {
@@ -173,6 +175,7 @@ export async function upsertStandardEmployee(
       );
       membershipId = mRes.rows[0]?.id ?? uuidv7();
       if (mRes.rowCount === 0) {
+        newMemberUserId = userId;
         await tx.query(
           `INSERT INTO core_iam.org_memberships (
              id, user_id, tenant_id, employee_code, department, designation, status
@@ -400,6 +403,14 @@ export async function upsertStandardEmployee(
       clientEmployeeId: clientEmpId,
     };
   });
+  // After the commit: a person's first access anywhere fires approved "new user" automations.
+  if (newMemberUserId) {
+    const memberships = await withSystemTx((tx) =>
+      tx.query("SELECT 1 FROM core_iam.org_memberships WHERE user_id = $1 LIMIT 2", [newMemberUserId])
+    );
+    if (memberships.rowCount === 1) await runMailEvent({ type: "USER_CREATED", userId: newMemberUserId });
+  }
+  return saved;
 }
 
 export async function bulkImportStandardEmployeesCsv(ctx: TenantContext, csvText: string) {

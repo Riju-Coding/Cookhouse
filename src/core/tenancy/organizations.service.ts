@@ -95,6 +95,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "hrms.attendance:self",
       "people.directory:read",
       "analytics.bi:read",
+      "platform.mail:send",
     ],
   },
   internal_finance_controller: {
@@ -125,6 +126,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "comms.channel:post",
       "hrms.attendance:self",
       "docs.vault:read",
+      "platform.mail:send",
     ],
   },
   internal_developer: {
@@ -174,6 +176,8 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "analytics.bi:read",
       "people.directory:read",
       "hrms.attendance:self",
+      "platform.mail:send",
+      "platform.mail:approve",
     ],
   },
   internal_qa_tester: {
@@ -234,6 +238,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "hrms.leave:approve",
       "hrms.pii:read",
       "hrms.payroll:export",
+      "platform.mail:send",
     ],
   },
   vendor_hr_manager: {
@@ -257,6 +262,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "hrms.leave:approve",
       "hrms.pii:read",
       "hrms.payroll:export",
+      "platform.mail:send",
     ],
   },
   vendor_kitchen_manager: {
@@ -279,6 +285,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "vendor.qr:redeem",
       "people.directory:read",
       "hrms.attendance:self",
+      "platform.mail:send",
     ],
   },
   vendor_executive_chef: {
@@ -365,6 +372,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "hrms.leave:approve",
       "hrms.pii:read",
       "hrms.payroll:export",
+      "platform.mail:send",
     ],
   },
   client_hr_admin: {
@@ -386,6 +394,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<
       "hrms.leave:approve",
       "hrms.pii:read",
       "hrms.payroll:export",
+      "platform.mail:send",
     ],
   },
   client_building_admin: {
@@ -481,8 +490,11 @@ export async function ensureSystemRolesSeeded(): Promise<Map<string, string>> {
       slugToId.set(row.slug, row.id);
     }
 
+    // Only permissions the database knows: a permission added in code before its migration
+    // has run must not stop every server from starting (role_permissions has a foreign key).
+    const known = new Set((await tx.query<{ key: string }>("SELECT key FROM core_iam.permissions")).rows.map((r) => r.key));
     const pairs = templates.flatMap(([slug, spec]) =>
-      spec.permissions.map((permKey) => [slugToId.get(slug)!, permKey] as const)
+      spec.permissions.filter((permKey) => known.has(permKey)).map((permKey) => [slugToId.get(slug)!, permKey] as const)
     );
     await tx.query(
       `INSERT INTO core_iam.role_permissions (role_id, permission_key)

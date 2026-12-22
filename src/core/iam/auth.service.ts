@@ -29,6 +29,7 @@ import { authorize } from "@/src/core/iam/policy";
 import { loadEffectivePermissions } from "@/src/core/iam/permission-catalog";
 import { describePasswordProblems } from "@/src/core/security/password-policy";
 import { logger } from "@/src/core/observability/logger";
+import { runMailEvent } from "@/src/core/notify/mail-center.service";
 
 export interface SessionTokenClaims {
   sub: string; // userId
@@ -107,7 +108,8 @@ export async function grantOrgMembership(
   const input = GrantMembershipSchema.parse(rawInput);
   const roleMap = await ensureSystemRolesSeeded();
 
-  return withSystemTx(async (tx) => {
+  let firstAccess = false;
+  const granted = await withSystemTx(async (tx) => {
     const orgRes = await tx.query<{ org_type: string }>(
       "SELECT org_type::text FROM core_tenancy.organizations WHERE id = $1",
       [input.tenantId]
@@ -122,6 +124,9 @@ export async function grantOrgMembership(
     const membershipId = existing.rows[0]?.id ?? uuidv7();
 
     if (existing.rowCount === 0) {
+      // The person's first access anywhere: the moment a welcome email makes sense.
+      firstAccess =
+        (await tx.query("SELECT 1 FROM core_iam.org_memberships WHERE user_id = $1 LIMIT 1", [input.userId])).rowCount === 0;
       await tx.query(
         `INSERT INTO core_iam.org_memberships (
            id, user_id, tenant_id, employee_code, department, designation, scoped_location_ids, status
@@ -182,6 +187,9 @@ export async function grantOrgMembership(
 
     return { membershipId, ...input };
   });
+  // After the commit: approved "new user" automations (e.g. the welcome email). Never throws.
+  if (firstAccess) await runMailEvent({ type: "USER_CREATED", userId: input.userId });
+  return granted;
 }
 
 async function checkAndRecordLoginRateLimit(identifier: string, ipAddress: string): Promise<string> {

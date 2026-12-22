@@ -77,7 +77,7 @@ export const ADMIN_NAVIGATION: AdminNavItem[] = [
   { name: "INhouseFM Workplace (HR/ITSM)", href: "/admin/inhouse-workplace", icon: ClipboardList, category: "tasks", ecosystem: "workplace", engine: "INHOUSE_V2" },
   { name: "INhouseFM People & Roles", href: "/admin/inhouse-people", icon: Users, category: "system-admin", ecosystem: "workplace", engine: "INHOUSE_V2" },
   { name: "INhouseFM DevOps & Projects", href: "/admin/inhouse-devops-pm", icon: Code, category: "tasks", ecosystem: "devops_pm", engine: "INHOUSE_V2" },
-  { name: "Mail Servers", href: "/admin/mail-settings", icon: Mail, category: "system-admin", ecosystem: "platform_bi", engine: "INHOUSE_V2" },
+  { name: "Mail Center", href: "/admin/mail-settings", icon: Mail, category: "system-admin", ecosystem: "platform_bi", engine: "INHOUSE_V2" },
   { name: "INhouseFM Automation & BI", href: "/admin/inhouse-automation-bi", icon: Sparkles, category: "system-admin", ecosystem: "platform_bi", engine: "INHOUSE_V2" },
   { name: "Team Management", href: "/admin/team-management", icon: Users, category: "main", ecosystem: "workplace", engine: "FIRESTORE_LIVE" },
   { name: "Ingredients", href: "/admin/ingredients", icon: Package, category: "ingredients", ecosystem: "vendor_erp", engine: "FIRESTORE_LIVE" },

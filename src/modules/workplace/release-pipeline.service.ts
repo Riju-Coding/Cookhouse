@@ -16,6 +16,7 @@ import { authorize } from "@/src/core/iam/policy";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "@/src/core/errors/problem";
 import { decryptSecret, uuidv7 } from "@/src/core/security/crypto";
 import { recordAuditInTx } from "@/src/core/audit/audit.service";
+import { runMailEvent } from "@/src/core/notify/mail-center.service";
 
 export const PRODUCTION_BRANCH = "main";
 export const TESTING_BRANCH = "staging";
@@ -592,7 +593,7 @@ export async function startTestingRound(
   const testingHead = (await gh<any>(cfgForHead, "GET", `${repoPath(cfgForHead)}/branches/${encodeURIComponent(TESTING_BRANCH)}`))
     ?.commit?.sha as string | undefined;
 
-  return withTenantTx(ctx, async (tx) => {
+  const round = await withTenantTx(ctx, async (tx) => {
     const cfg = await loadGitHubConfig(tx);
     if (!cfg) throw new ValidationError("Connect GitHub first.");
     if (testingHead) {
@@ -685,6 +686,9 @@ export async function startTestingRound(
     });
     return { releaseId: id, releaseNumber, commitSha: testing.commit_sha, testingUrl: testing.environment_url };
   });
+  // After the commit: an approved "testing round started" automation emails the testers.
+  await runMailEvent({ type: "TESTING_ROUND_STARTED", releaseId: round.releaseId });
+  return round;
 }
 
 /** A tester's verdict. One verdict per tester per release; a new verdict replaces theirs. */

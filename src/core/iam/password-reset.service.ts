@@ -184,6 +184,65 @@ export async function requestPasswordReset(input: {
   }
 }
 
+/** Welcome links in onboarding emails live longer than reset links: people open them days later. */
+export const ONBOARDING_LINK_TTL_HOURS = 72;
+
+/**
+ * Creates a one-time "choose your password" link for an onboarding email. The link goes only
+ * into the email sent to the account's own address; the sender never sees it. Returns null
+ * when the account is not active or has had too many links this hour (the email then points
+ * at "Forgot password" instead).
+ */
+export async function issueOnboardingLink(input: {
+  userId: string;
+  issuedBy: string | null;
+  tenantId?: string | null;
+  requestOrigin?: string;
+}): Promise<string | null> {
+  const secret = randomToken(32);
+  const ok = await withSystemTx(async (tx) => {
+    const user = (
+      await tx.query<{ id: string }>(
+        "SELECT id FROM core_iam.users WHERE id = $1 AND status = 'ACTIVE' AND email IS NOT NULL FOR UPDATE",
+        [input.userId]
+      )
+    ).rows[0];
+    if (!user) return false;
+    const recent = Number(
+      (
+        await tx.query<{ n: string }>(
+          `SELECT count(*) AS n FROM core_iam.password_reset_tokens
+           WHERE user_id = $1 AND created_at > now() - interval '1 hour'`,
+          [user.id]
+        )
+      ).rows[0].n
+    );
+    if (recent >= RESET_LINKS_PER_ACCOUNT_PER_HOUR) return false;
+    await tx.query(
+      `UPDATE core_iam.password_reset_tokens SET superseded_at = now()
+       WHERE user_id = $1 AND used_at IS NULL AND superseded_at IS NULL`,
+      [user.id]
+    );
+    const id = uuidv7();
+    await tx.query(
+      `INSERT INTO core_iam.password_reset_tokens (id, user_id, token_hash, expires_at, purpose)
+       VALUES ($1, $2, $3, now() + make_interval(hours => $4), 'ONBOARDING')`,
+      [id, user.id, sha256Hex(secret), ONBOARDING_LINK_TTL_HOURS]
+    );
+    await recordAuditInTx(tx, {
+      tenantId: input.tenantId ?? null,
+      actorUserId: input.issuedBy,
+      action: "auth.onboarding_link_issued",
+      resourceType: "user",
+      resourceId: user.id,
+      diff: { tokenId: id, ttlHours: ONBOARDING_LINK_TTL_HOURS },
+    });
+    return true;
+  });
+  if (!ok) return null;
+  return `${appBaseUrl(input.requestOrigin)}/reset-password?welcome=1&token=${encodeURIComponent(secret)}`;
+}
+
 type ValidToken = { id: string; user_id: string; email: string; password_hash: string | null };
 
 async function findUsableToken(secret: string, lock: boolean, tx: SqlClient) {

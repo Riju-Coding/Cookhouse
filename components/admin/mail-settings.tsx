@@ -111,6 +111,12 @@ const PURPOSE_LABELS: Record<string, string> = {
   stock_change_request: "Stock approval request",
   stock_change_decision: "Stock request decision",
   stock_daily_card: "Stock daily card",
+  mail_center: "Mail Center",
+  mail_automation: "Mail automation",
+  onboarding: "Welcome email",
+  tester_invite: "Tester invite",
+  set_password_reminder: "Sign-in reminder",
+  general_notice: "Notice",
 }
 
 function readCsrfCookie(): string {
@@ -179,7 +185,7 @@ const EMPTY_FORM: FormState = {
   makeDefault: false,
 }
 
-export function MailSettings() {
+export function MailSettings({ embedded = false }: { embedded?: boolean } = {}) {
   const { userProfile } = useAuth()
   const [setup, setSetup] = useState<Setup | null>(null)
   const [loadError, setLoadError] = useState("")
@@ -317,16 +323,22 @@ export function MailSettings() {
   const presetHelp = PRESETS.find((p) => p.key === preset)?.help
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-6">
+    <div className={embedded ? "space-y-6" : "p-6 max-w-6xl mx-auto space-y-6"}>
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2">
-            <Mail className="h-6 w-6 text-indigo-600" /> Mail Servers
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            The SMTP servers the platform sends email through: password resets now, menu delivery with Excel files next.
+        {embedded ? (
+          <p className="text-sm text-muted-foreground">
+            The SMTP servers all email goes through, a test send for each, and the log of every email.
           </p>
-        </div>
+        ) : (
+          <div>
+            <h1 className="text-2xl font-bold flex items-center gap-2">
+              <Mail className="h-6 w-6 text-indigo-600" /> Mail Servers
+            </h1>
+            <p className="text-sm text-muted-foreground mt-1">
+              The SMTP servers the platform sends email through: password resets now, menu delivery with Excel files next.
+            </p>
+          </div>
+        )}
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={load} disabled={refreshing}>
             <RefreshCw className={`h-4 w-4 mr-1.5 ${refreshing ? "animate-spin" : ""}`} /> Refresh
