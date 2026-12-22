@@ -39,8 +39,15 @@ import { StockIngredientPicker } from "@/components/admin/stock-ingredient-picke
 import { DispatchVarianceTab } from "@/components/admin/stock-dispatch-variance-tab"
 import { StockItemTrailDialog } from "@/components/admin/stock-item-trail-dialog"
 import { StockChangeReview } from "@/components/admin/stock-change-review"
+import { StockDailyCardDialog } from "@/components/admin/stock-daily-card-dialog"
 import { StockLedgerDrilldownRow, type DrilldownSection } from "@/components/admin/stock-ledger-drilldown"
 import { StockEntryEditRow, type StockEditMode } from "@/components/admin/stock-entry-editor"
+import {
+  DEPT_TYPE_LABELS,
+  ENTRY_UNITS,
+  StockEntryRefsProvider,
+  type StockEntryRefs,
+} from "@/components/admin/stock-entry-form"
 import { reportStockWriteError, StockReasonPromptHost } from "@/components/admin/stock-reason-prompt"
 import { stockChangeApi, type StockReviewSummary } from "@/lib/stock-change-client"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -82,6 +89,7 @@ import {
   IndianRupee,
   Layers,
   Loader2,
+  Mail,
   Package,
   Pencil,
   Plus,
@@ -98,15 +106,6 @@ import {
   X,
 } from "lucide-react"
 
-const DEPT_TYPE_LABELS: Record<StockDepartmentType, string> = {
-  kitchen_section: "Kitchen Section",
-  client_company: "Client Company",
-  internal_dept: "Internal Dept",
-  staff_vip: "Staff / VIP",
-  utility: "Packing & Utility",
-}
-
-const ENTRY_UNITS = ["Kg", "Gm", "Ltr", "Ml", "Pcs", "Tray", "Tin", "Dozen", "Packet", "Bottle", "Box"]
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10)
@@ -145,6 +144,8 @@ export function StockManagementWorkspace() {
       manageDepartments: hasPermission("stock.department:manage"),
       importWorkbook: hasPermission("stock.import:run"),
       exportReports: hasPermission("stock.report:export"),
+      viewLedger: hasPermission("stock.ledger:view"),
+      sendStockCard: hasPermission("stock.report:export") || hasPermission("stock.change:approve"),
     }),
     [hasPermission]
   )
@@ -206,6 +207,7 @@ export function StockManagementWorkspace() {
   const [exporting, setExporting] = useState(false)
   const [exportingTemplate, setExportingTemplate] = useState(false)
   const [exportingDateWise, setExportingDateWise] = useState(false)
+  const [stockCardOpen, setStockCardOpen] = useState(false)
   const [carryingForward, setCarryingForward] = useState(false)
   const [carryForwardModalOpen, setCarryForwardModalOpen] = useState(false)
   const [carryIncludeZeros, setCarryIncludeZeros] = useState(false)
@@ -1186,6 +1188,29 @@ export function StockManagementWorkspace() {
     }
   }
 
+  // Collections every stock entry form on this page picks from (same as Record Issue / Purchase).
+  const entryRefs: StockEntryRefs = useMemo(
+    () => ({
+      ingredientsById,
+      services: dataset.services,
+      subServices: dataset.subServices,
+      departments: dataset.departments,
+      companies: dataset.companies,
+      buildings: dataset.buildings,
+      suppliers: dataset.suppliers,
+      knownSuppliers: [
+        ...new Set(
+          [...dataset.suppliers.map((x) => x.name), ...dataset.purchases.map((x) => x.supplierName || "")]
+            .map((x) => x.trim())
+            .filter(Boolean)
+        ),
+      ].sort(),
+      isApprover: Boolean(reviewSummary?.isApprover),
+      userLabel: userProfile?.email || userProfile?.name || "stock-manager",
+    }),
+    [ingredientsById, dataset, reviewSummary?.isApprover, userProfile?.email, userProfile?.name]
+  )
+
   if (loading) {
     return (
       <div className="space-y-5 max-w-[1600px] mx-auto pb-12 animate-in fade-in duration-300">
@@ -1272,6 +1297,8 @@ export function StockManagementWorkspace() {
   }
 
   const trailPermissions = {
+    createPurchase: can.createPurchase,
+    createIssue: can.createIssue,
     editOpening: can.editOpening,
     editPurchase: can.editPurchase,
     deletePurchase: can.deletePurchase,
@@ -1330,6 +1357,7 @@ export function StockManagementWorkspace() {
   }
 
   return (
+    <StockEntryRefsProvider value={entryRefs}>
     <div className="space-y-5 max-w-[1600px] mx-auto pb-12">
       {/* ─── Header ────────────────────────────────────────────────────────── */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white border rounded-xl p-4 shadow-sm">
@@ -1432,6 +1460,10 @@ export function StockManagementWorkspace() {
           </Button>
             </>
           )}
+          <Button variant="outline" size="sm" onClick={() => setStockCardOpen(true)}>
+            <Mail className="h-4 w-4 mr-1.5 text-emerald-700" />
+            Daily Stock Card
+          </Button>
           {can.exportReports && (
             <Button size="sm" onClick={handleExportExcel} disabled={exporting} className="bg-emerald-700 hover:bg-emerald-800 text-white">
               {exporting ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Download className="h-4 w-4 mr-1.5" />}
@@ -2574,9 +2606,7 @@ export function StockManagementWorkspace() {
                       {rowEdit?.key === `purchase:${p.id}` && (
                         <StockEntryEditRow
                           colSpan={7}
-                          entry={{ kind: "purchase", id: p.id, date: p.date, qty: Number(p.qty) || 0, rate: Number(p.rate) || 0, unit: p.unit, title: `${p.ingredientName} · ${p.supplierName || "purchase"}` }}
-                          mode={rowEdit.mode}
-                          isApprover={Boolean(reviewSummary?.isApprover)}
+                          target={{ mode: rowEdit.mode, kind: "purchase", entry: p }}
                           onCancel={() => setRowEdit(null)}
                           onDone={finishRowEdit}
                         />
@@ -3080,9 +3110,7 @@ export function StockManagementWorkspace() {
                       {rowEdit?.key === `issue:${iss.id}` && (
                         <StockEntryEditRow
                           colSpan={8}
-                          entry={{ kind: "issue", id: iss.id, date: iss.date, qty: Number(iss.qty) || 0, rate: Number(iss.rate) || 0, unit: iss.unit, title: `${iss.ingredientName} · ${iss.serviceName || iss.companyName || iss.departmentName || iss.issuedTo}` }}
-                          mode={rowEdit.mode}
-                          isApprover={Boolean(reviewSummary?.isApprover)}
+                          target={{ mode: rowEdit.mode, kind: "issue", entry: iss }}
                           onCancel={() => setRowEdit(null)}
                           onDone={finishRowEdit}
                         />
@@ -3250,9 +3278,7 @@ export function StockManagementWorkspace() {
                       {rowEdit?.key === `opening:${s.id}` && (
                         <StockEntryEditRow
                           colSpan={7}
-                          entry={{ kind: "opening", id: s.id, date: s.effectiveDate, qty: Number(s.openingQty) || 0, rate: Number(s.rate) || 0, unit: s.unit, title: `${s.ingredientName} · opening` }}
-                          mode={rowEdit.mode}
-                          isApprover={Boolean(reviewSummary?.isApprover)}
+                          target={{ mode: rowEdit.mode, kind: "opening", entry: s }}
                           onCancel={() => setRowEdit(null)}
                           onDone={finishRowEdit}
                         />
@@ -3302,6 +3328,13 @@ export function StockManagementWorkspace() {
         userEmail={userProfile?.email}
         onImported={() => loadAll(true)}
         onDownloadTemplate={handleDownloadMultiDateTemplate}
+      />
+      <StockDailyCardDialog
+        open={stockCardOpen}
+        onOpenChange={setStockCardOpen}
+        defaultDate={toDate}
+        canSend={can.sendStockCard}
+        canSeeAmounts={can.viewLedger}
       />
 
       {/* ─── Carry Forward Closing Confirmation Dialog ──────────────────────── */}
@@ -3455,5 +3488,6 @@ export function StockManagementWorkspace() {
         </DialogContent>
       </Dialog>
     </div>
+    </StockEntryRefsProvider>
   )
 }

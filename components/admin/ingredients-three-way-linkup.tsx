@@ -138,6 +138,8 @@ interface IngredientsThreeWayLinkupProps {
   getMasterSupplierName: (master: Ingredient | null | undefined) => string
   onLinkStoreItemToMaster: (sheetItem: SheetRateItem, master: Ingredient, applyRateNow: boolean) => Promise<void>
   onUnlinkStoreItem?: (sheetItem: SheetRateItem) => Promise<void>
+  /** Stock Excel names linked to a main ingredient (rate-mapping rows keyed stock__*). Read-only here. */
+  stockNameLinks?: Array<{ key: string; name: string; masterId: string }>
 }
 
 const normTxt = (s: string) =>
@@ -171,7 +173,17 @@ export function IngredientsThreeWayLinkup({
   getMasterSupplierName,
   onLinkStoreItemToMaster,
   onUnlinkStoreItem,
+  stockNameLinks = [],
 }: IngredientsThreeWayLinkupProps) {
+  const stockNamesByMasterId = useMemo(() => {
+    const out = new Map<string, string[]>()
+    for (const link of stockNameLinks) {
+      const list = out.get(link.masterId) || []
+      list.push(link.name)
+      out.set(link.masterId, list)
+    }
+    return out
+  }, [stockNameLinks])
   const [recipes, setRecipes] = useState<RecipeDocLite[]>([])
   const [loadingSql, setLoadingSql] = useState(false)
   const [hasLoadedSql, setHasLoadedSql] = useState(false)
@@ -1261,6 +1273,12 @@ export function IngredientsThreeWayLinkup({
                             ))
                           ) : (
                             <span className="text-[11px] text-slate-400 italic block">No Store Rate item linked</span>
+                          )}
+                          {(stockNamesByMasterId.get(row.master.id) || []).length > 0 && (
+                            <div className="text-[11px] text-slate-600" title="Names used in the stock Excel sheets that point to this ingredient">
+                              <span className="font-medium text-slate-500">Stock sheet names: </span>
+                              {(stockNamesByMasterId.get(row.master.id) || []).join(", ")}
+                            </div>
                           )}
                           <div>
                             <Button

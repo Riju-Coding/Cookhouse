@@ -110,6 +110,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   stock_change_alert: "Stock change alert",
   stock_change_request: "Stock approval request",
   stock_change_decision: "Stock request decision",
+  stock_daily_card: "Stock daily card",
 }
 
 function readCsrfCookie(): string {

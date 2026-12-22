@@ -59,6 +59,27 @@ export async function legacyIamFetch<T = any>(path: string, init: RequestInit = 
   return (await res.json()) as T;
 }
 
+/** Like legacyIamFetch, for a file response (e.g. an Excel download). Returns the file and its name. */
+export async function legacyIamFetchFile(path: string): Promise<{ blob: Blob; fileName: string }> {
+  const headers = new Headers();
+  if (auth.currentUser) {
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      if (idToken) headers.set("authorization", `Bearer ${idToken}`);
+    } catch {
+      // Cookie session still works without the Firebase token
+    }
+  }
+  const res = await fetch(path, { headers, credentials: "include" });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new LegacyApiError(errBody.detail || errBody.title || `Download failed (${res.status})`, res.status, errBody.code);
+  }
+  const disposition = res.headers.get("content-disposition") || "";
+  const fileName = /filename="?([^";]+)"?/i.exec(disposition)?.[1] || "download";
+  return { blob: await res.blob(), fileName };
+}
+
 /**
  * Exchanges a Firebase ID token for INhouseFM HTTP-only session cookies so both
  * legacy pages and new `/api/v1/*` Cloud SQL endpoints share one authenticated session.

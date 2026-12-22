@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertTriangle, History, Loader2, Pencil, Trash2 } from "lucide-react"
+import { AlertTriangle, History, Loader2, Pencil, Plus, Trash2 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -22,7 +22,8 @@ import type {
   StockOpeningSnapshot,
   StockPurchaseEntry,
 } from "@/lib/stock-management"
-import { StockEntryEditRow, type EditableStockEntry, type StockEditMode } from "@/components/admin/stock-entry-editor"
+import { StockEntryEditRow, type StockEditMode } from "@/components/admin/stock-entry-editor"
+import { DESTINATION_LABELS, StockEntryForm, type IssueDestination } from "@/components/admin/stock-entry-form"
 
 const qtyFmt = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 3 })
 const inrFmt = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -93,6 +94,8 @@ const SOURCE_LABEL: Record<string, string> = {
 }
 
 export interface StockTrailPermissions {
+  createPurchase: boolean
+  createIssue: boolean
   editOpening: boolean
   editPurchase: boolean
   deletePurchase: boolean
@@ -141,6 +144,7 @@ export function StockItemTrailDialog(props: Props) {
   const [historyFor, setHistoryFor] = useState<string | null>(null)
   const [history, setHistory] = useState<StockChangeView[]>([])
   const [editing, setEditing] = useState<{ key: string; mode: StockEditMode } | null>(null)
+  const [adding, setAdding] = useState<{ kind: "purchase" | "issue"; destination?: IssueDestination } | null>(null)
   const [showEarlier, setShowEarlier] = useState(false)
 
   const today = istToday()
@@ -163,6 +167,7 @@ export function StockItemTrailDialog(props: Props) {
       void loadChanges()
       setHistoryFor(null)
       setEditing(null)
+      setAdding(null)
       setShowEarlier(false)
     }
   }, [open, loadChanges])
@@ -199,21 +204,9 @@ export function StockItemTrailDialog(props: Props) {
   const canDelete = (e: TrailEntry) =>
     e.kind === "opening" ? can.editOpening : e.kind === "purchase" ? can.deletePurchase : can.deleteIssue
 
-  const toEditable = (e: TrailEntry): EditableStockEntry => {
-    const raw = e.entry as any
-    return {
-      kind: e.kind,
-      id: e.id,
-      date: e.date,
-      qty: e.kind === "opening" ? Number(raw.openingQty) || 0 : Math.abs(e.qty),
-      rate: Number(raw.rate) || 0,
-      unit: e.unit || unit,
-      title: `${ingredientName} · ${e.label}`,
-    }
-  }
-
   const finishEdit = async () => {
     setEditing(null)
+    setAdding(null)
     await props.onChanged()
     await loadChanges()
   }
@@ -275,7 +268,10 @@ export function StockItemTrailDialog(props: Props) {
               <History className="h-3.5 w-3.5" />
             </Button>
             {canEdit(e) && (
-              <Button variant="ghost" size="icon" className="h-7 w-7" title="Edit" onClick={() => setEditing({ key, mode: "edit" })}>
+              <Button variant="ghost" size="icon" className="h-7 w-7" title="Edit" onClick={() => {
+                  setAdding(null)
+                  setEditing({ key, mode: "edit" })
+                }}>
                 <Pencil className="h-3.5 w-3.5" />
               </Button>
             )}
@@ -285,7 +281,10 @@ export function StockItemTrailDialog(props: Props) {
                 size="icon"
                 className="h-7 w-7 text-rose-600"
                 title="Delete"
-                onClick={() => setEditing({ key, mode: "delete" })}
+                onClick={() => {
+                  setAdding(null)
+                  setEditing({ key, mode: "delete" })
+                }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
@@ -295,9 +294,7 @@ export function StockItemTrailDialog(props: Props) {
         {editing?.key === key && (
           <StockEntryEditRow
             colSpan={6}
-            entry={toEditable(e)}
-            mode={editing.mode}
-            isApprover={isApprover}
+            target={{ mode: editing.mode, kind: e.kind, entry: e.entry as Record<string, any> }}
             onCancel={() => setEditing(null)}
             onDone={finishEdit}
           />
@@ -353,7 +350,7 @@ export function StockItemTrailDialog(props: Props) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-5xl max-h-[90vh] flex flex-col">
+      <DialogContent className="w-[96vw] max-w-[1400px] sm:max-w-[1400px] h-[92vh] max-h-[92vh] flex flex-col p-6">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <History className="h-4 w-4 text-indigo-600" />
@@ -406,6 +403,55 @@ export function StockItemTrailDialog(props: Props) {
                 ))}
               </div>
             </div>
+          )}
+
+          {(can.createPurchase || can.createIssue) && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-md border bg-slate-50 px-3 py-2">
+              <span className="text-xs font-semibold text-slate-700 mr-1">Add an entry for {ingredientName}:</span>
+              {can.createPurchase && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs bg-white border-emerald-300 text-emerald-800 hover:bg-emerald-50"
+                  onClick={() => {
+                    setEditing(null)
+                    setAdding({ kind: "purchase" })
+                  }}
+                >
+                  <Plus className="h-3.5 w-3.5 mr-1" /> Purchase
+                </Button>
+              )}
+              {can.createIssue &&
+                (Object.keys(DESTINATION_LABELS) as IssueDestination[]).map((d) => (
+                  <Button
+                    key={d}
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs bg-white"
+                    onClick={() => {
+                      setEditing(null)
+                      setAdding({ kind: "issue", destination: d })
+                    }}
+                  >
+                    <Plus className="h-3.5 w-3.5 mr-1" /> Issue: {DESTINATION_LABELS[d]}
+                  </Button>
+                ))}
+            </div>
+          )}
+
+          {adding && (
+            <StockEntryForm
+              key={`${adding.kind}-${adding.destination || ""}`}
+              target={{
+                mode: "add",
+                kind: adding.kind,
+                ingredientId,
+                date: toDate > today ? today : toDate,
+                destination: adding.destination,
+              }}
+              onCancel={() => setAdding(null)}
+              onDone={finishEdit}
+            />
           )}
 
           {trail.unusedOpenings.length > 0 && (
