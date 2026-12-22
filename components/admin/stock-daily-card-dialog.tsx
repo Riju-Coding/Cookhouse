@@ -19,6 +19,23 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 
 type Mode = "qty" | "amount" | "both"
 
+type Column = "category" | "rate" | "unit" | "opening" | "purchase" | "consumption" | "breakup" | "closing" | "rateSource"
+
+/** Same keys and order as the server (src/modules/vendor-erp/stock-daily-card.ts). */
+const COLUMNS: Array<{ key: Column; label: string; hint: string; money?: boolean }> = [
+  { key: "category", label: "Category (GP)", hint: "Rows grouped by GP; + opens the items" },
+  { key: "rate", label: "Rate", hint: "₹ per unit", money: true },
+  { key: "unit", label: "Unit", hint: "" },
+  { key: "opening", label: "Opening", hint: "" },
+  { key: "purchase", label: "Purchase", hint: "" },
+  { key: "consumption", label: "Total consumption", hint: "" },
+  { key: "breakup", label: "Consumption breakup", hint: "Lunch, Dinner, Live counter, Food Sauda…; + opens it" },
+  { key: "closing", label: "Closing", hint: "" },
+  { key: "rateSource", label: "Rate source", hint: "Rate period and last change", money: true },
+]
+const DEFAULT_COLUMNS: Column[] = ["category", "rate", "unit", "opening", "purchase", "consumption", "breakup", "closing"]
+const VALUE_COLUMNS: Column[] = ["opening", "purchase", "consumption", "breakup", "closing"]
+
 interface Recipient {
   email: string
   name: string
@@ -28,6 +45,7 @@ interface Schedule {
   enabled: boolean
   recipients: string[]
   mode: Mode
+  columns?: Column[]
   updatedBy?: string
   updatedAt?: string
   lastSentDate?: string
@@ -61,6 +79,7 @@ export function StockDailyCardDialog({
   const [fromDate, setFromDate] = useState(defaultDate)
   const [toDate, setToDate] = useState(defaultDate)
   const [mode, setMode] = useState<Mode>(canSeeAmounts ? "both" : "qty")
+  const [columns, setColumns] = useState<Column[]>(DEFAULT_COLUMNS)
   const [people, setPeople] = useState<Recipient[]>([])
   const [selected, setSelected] = useState<string[]>([])
   const [extra, setExtra] = useState("")
@@ -101,9 +120,23 @@ export function StockDailyCardDialog({
 
   const dateError =
     !fromDate ? "Choose a date." : rangeMode && (!toDate || toDate < fromDate) ? "The end date is before the start date." : ""
+  const columnError = columns.some((c) => VALUE_COLUMNS.includes(c))
+    ? ""
+    : "Choose at least one of Opening, Purchase, Consumption or Closing."
+  const formError = dateError || columnError
+
+  const toggleColumn = (key: Column, on: boolean) =>
+    setColumns((cur) => {
+      let next = on ? [...cur, key] : cur.filter((c) => c !== key)
+      // The breakup folds under the total, so they go together.
+      if (on && key === "breakup") next = [...next, "consumption"]
+      if (!on && key === "consumption") next = next.filter((c) => c !== "breakup")
+      const set = new Set(next)
+      return COLUMNS.map((c) => c.key).filter((k) => set.has(k))
+    })
 
   const query = () =>
-    new URLSearchParams({ view: "file", fromDate, toDate: effectiveTo, mode }).toString()
+    new URLSearchParams({ view: "file", fromDate, toDate: effectiveTo, mode, columns: columns.join(",") }).toString()
 
   const toggle = (email: string, on: boolean) =>
     setSelected((cur) => (on ? Array.from(new Set([...cur, email])) : cur.filter((e) => e !== email)))
@@ -133,7 +166,7 @@ export function StockDailyCardDialog({
     try {
       const res = await legacyIamFetch<{ status: string; error?: string; recipients: number }>(API, {
         method: "POST",
-        body: JSON.stringify({ action: "SEND", fromDate, toDate: effectiveTo, mode, recipients: allRecipients, note }),
+        body: JSON.stringify({ action: "SEND", fromDate, toDate: effectiveTo, mode, columns, recipients: allRecipients, note }),
       })
       if (res.status === "SENT") {
         toast({ title: "Stock card sent", description: `Emailed to ${res.recipients} ${res.recipients === 1 ? "person" : "people"}.` })
@@ -154,7 +187,7 @@ export function StockDailyCardDialog({
     try {
       const res = await legacyIamFetch<{ schedule: Schedule }>(API, {
         method: "POST",
-        body: JSON.stringify({ action: "SCHEDULE", enabled, recipients: allRecipients, mode }),
+        body: JSON.stringify({ action: "SCHEDULE", enabled, recipients: allRecipients, mode, columns }),
       })
       setSchedule({ ...res.schedule, canSend: true })
       toast({
@@ -176,6 +209,7 @@ export function StockDailyCardDialog({
     setSelected(schedule.recipients.filter((e) => known.has(e)))
     setExtra(schedule.recipients.filter((e) => !known.has(e)).join(", "))
     setMode(schedule.mode)
+    if (schedule.columns?.length) setColumns(schedule.columns)
   }
 
   return (
@@ -186,8 +220,8 @@ export function StockDailyCardDialog({
             <Mail className="h-5 w-5 text-emerald-700" /> Daily stock card
           </DialogTitle>
           <DialogDescription>
-            Excel with opening, purchase, consumption split by kitchen meal, department and sister concern (Food Sauda,
-            SBI, …), and closing. Rates come from Ingredients → date-wise rate, with the period each rate is from.
+            Excel grouped by category (GP) with opening, purchase, consumption and closing. In Excel, + on the left opens a
+            category&apos;s items and + above Total consumption opens the breakup (meals, departments, Food Sauda, SBI, …).
           </DialogDescription>
         </DialogHeader>
 
@@ -237,6 +271,41 @@ export function StockDailyCardDialog({
                 )
               })}
             </div>
+          </section>
+
+          {/* Columns */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label className="font-semibold">Columns</Label>
+              <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setColumns(DEFAULT_COLUMNS)}>
+                Reset
+              </Button>
+            </div>
+            <p className="text-xs text-slate-500">S.No and Item name are always included.</p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-x-4 gap-y-1.5">
+              {COLUMNS.map((c) => {
+                const off = c.money && mode === "qty"
+                return (
+                  <label
+                    key={c.key}
+                    className={`flex items-start gap-2 text-sm ${off ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}
+                    title={off ? "Shown only with Amount or Both" : c.hint}
+                  >
+                    <Checkbox
+                      className="mt-0.5"
+                      disabled={off}
+                      checked={columns.includes(c.key) && !off}
+                      onCheckedChange={(v) => toggleColumn(c.key, Boolean(v))}
+                    />
+                    <span>
+                      {c.label}
+                      {c.hint && <span className="block text-[11px] leading-tight text-slate-500">{c.hint}</span>}
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+            {columnError && <p className="text-xs text-red-600">{columnError}</p>}
           </section>
 
           {/* Recipients */}
@@ -318,7 +387,7 @@ export function StockDailyCardDialog({
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={busy !== "" || allRecipients.length === 0 || badExtra.length > 0}
+                    disabled={busy !== "" || Boolean(columnError) || allRecipients.length === 0 || badExtra.length > 0}
                     onClick={() => saveSchedule(true)}
                   >
                     {busy === "schedule" && <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />}
@@ -331,14 +400,14 @@ export function StockDailyCardDialog({
         </div>
 
         <DialogFooter className="gap-2">
-          <Button variant="outline" onClick={handleDownload} disabled={busy !== "" || Boolean(dateError)}>
+          <Button variant="outline" onClick={handleDownload} disabled={busy !== "" || Boolean(formError)}>
             {busy === "download" ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Download className="h-4 w-4 mr-1.5" />}
             Download Excel
           </Button>
           {canSend && (
             <Button
               onClick={handleSend}
-              disabled={busy !== "" || Boolean(dateError) || allRecipients.length === 0 || badExtra.length > 0}
+              disabled={busy !== "" || Boolean(formError) || allRecipients.length === 0 || badExtra.length > 0}
               className="bg-emerald-700 hover:bg-emerald-800 text-white"
             >
               {busy === "send" ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Send className="h-4 w-4 mr-1.5" />}

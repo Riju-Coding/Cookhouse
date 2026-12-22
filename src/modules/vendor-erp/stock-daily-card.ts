@@ -7,6 +7,7 @@
  * Pure: no database or mail here, so it can be tested with plain objects.
  */
 import ExcelJS from "exceljs";
+import JSZip from "jszip";
 import type { Ingredient, Template, Supplier } from "@/lib/firestore";
 import {
   computeStockLedger,
@@ -28,6 +29,8 @@ export interface StockCardInput {
   templates: Template[];
   suppliers: Supplier[];
   departments?: StockIssueDepartment[];
+  /** GP list (Ingredients → GP); an item's GP is its category on the card. */
+  gps?: Array<{ id: string; name: string }>;
   snapshots: StockOpeningSnapshot[];
   purchases: StockPurchaseEntry[];
   consumptions: StockConsumptionEntry[];
@@ -339,6 +342,7 @@ export function buildStockCardModel(input: StockCardInput): StockCardModel {
   }
 
   const ingById = new Map(input.ingredients.map((i) => [i.id, i]));
+  const gpName = new Map((input.gps || []).filter((g) => g.id && g.name).map((g) => [g.id, g.name.trim()]));
   const rows: StockCardRow[] = [];
   for (const r of ledger.rows) {
     if (!r.hasActivity && Math.abs(r.openingQty) <= 0.0001 && Math.abs(r.closingQty) <= 0.0001) continue;
@@ -350,7 +354,7 @@ export function buildStockCardModel(input: StockCardInput): StockCardModel {
     rows.push({
       ingredientId: r.ingredientId,
       name: r.ingredientName,
-      category: r.categoryName,
+      category: (ing.gpId && gpName.get(ing.gpId)) || r.categoryName || "General",
       unit: r.unit,
       openingQty: round(r.openingQty),
       purchaseQty: round(r.purchaseQty),
@@ -442,8 +446,66 @@ export function stockCardTotals(model: StockCardModel): StockCardTotals {
 
 // ─── Excel ────────────────────────────────────────────────────────────────────
 
+/** Columns the sender can choose. S.No and Item name are always there. */
+export const STOCK_CARD_COLUMNS = [
+  "category",
+  "rate",
+  "unit",
+  "opening",
+  "purchase",
+  "consumption",
+  "breakup",
+  "closing",
+  "rateSource",
+] as const;
+export type StockCardColumn = (typeof STOCK_CARD_COLUMNS)[number];
+
+export const STOCK_CARD_COLUMN_LABEL: Record<StockCardColumn, string> = {
+  category: "Category (GP)",
+  rate: "Rate",
+  unit: "Unit",
+  opening: "Opening",
+  purchase: "Purchase",
+  consumption: "Total consumption",
+  breakup: "Consumption breakup",
+  closing: "Closing",
+  rateSource: "Rate source",
+};
+
+export const STOCK_CARD_DEFAULT_COLUMNS: StockCardColumn[] = [
+  "category",
+  "rate",
+  "unit",
+  "opening",
+  "purchase",
+  "consumption",
+  "breakup",
+  "closing",
+];
+
+const VALUE_COLUMNS: StockCardColumn[] = ["opening", "purchase", "consumption", "breakup", "closing"];
+
+/**
+ * Cleans a column choice (array or comma list) into the fixed order. Nothing chosen = the default.
+ * The breakup hangs under the total, so choosing the breakup brings the total with it.
+ */
+export function normaliseStockCardColumns(raw: unknown): StockCardColumn[] {
+  if (raw === undefined || raw === null || raw === "") return [...STOCK_CARD_DEFAULT_COLUMNS];
+  const list = (Array.isArray(raw) ? raw : String(raw).split(","))
+    .map((c) => String(c || "").trim())
+    .filter(Boolean);
+  const chosen = new Set(list.filter((c): c is StockCardColumn => (STOCK_CARD_COLUMNS as readonly string[]).includes(c)));
+  if (chosen.has("breakup")) chosen.add("consumption");
+  return STOCK_CARD_COLUMNS.filter((c) => chosen.has(c));
+}
+
+export function hasStockCardValueColumn(columns: StockCardColumn[]): boolean {
+  return columns.some((c) => VALUE_COLUMNS.includes(c));
+}
+
 const HEAD_FILL = "FF1E3A5F";
 const SUB_FILL = "FFDCE6F2";
+const CATEGORY_FILL = "FFF1F5F9";
 const GROUP_FILL: Record<string, string> = {
   opening: "FFE8F0FE",
   purchase: "FFE6F4EA",
@@ -458,7 +520,16 @@ interface ValueCol {
   /** Second header row: destination name or the group name again. */
   label: string;
   kind: "qty" | "amount";
-  value: (r: StockCardRow) => number;
+  /** Quantity for the row; amounts are this times the rate. */
+  qty: (r: StockCardRow) => number;
+  /** Breakup column: grouped under "Total consumption" and folded away at first. */
+  detail: boolean;
+}
+
+interface FixedCol {
+  header: string;
+  width: number;
+  item: (r: StockCardRow, n: string) => string | number | null;
 }
 
 type StockCardMeta = { organisation?: string; generatedAt?: Date; generatedBy?: string };
@@ -466,18 +537,81 @@ type StockCardMeta = { organisation?: string; generatedAt?: Date; generatedBy?: 
 export async function buildStockCardWorkbook(
   model: StockCardModel,
   mode: StockCardMode,
-  meta: StockCardMeta = {}
+  meta: StockCardMeta = {},
+  columns: StockCardColumn[] = STOCK_CARD_DEFAULT_COLUMNS
 ): Promise<Buffer> {
+  const cols = normaliseStockCardColumns(columns);
   const wb = new ExcelJS.Workbook();
   wb.creator = meta.generatedBy || "INhouseFM";
   wb.created = meta.generatedAt || new Date();
   const days = model.days || [];
-  writeCardSheet(wb, model, mode, meta, days.length ? "Summary" : "Stock card", days.length ? "Summary" : "");
-  for (const day of days) writeCardSheet(wb, day, mode, meta, stockCardDaySheetName(day.fromDate), "");
-  writeNotesSheet(wb, model, mode);
+  writeCardSheet(wb, model, mode, meta, cols, days.length ? "Summary" : "Stock card", days.length ? "Summary" : "");
+  for (const day of days) writeCardSheet(wb, day, mode, meta, cols, stockCardDaySheetName(day.fromDate), "");
+  writeNotesSheet(wb, model, mode, cols);
 
   const out = await wb.xlsx.writeBuffer();
-  return Buffer.from(out as ArrayBuffer);
+  return fixSheetPropertiesOrder(Buffer.from(out as ArrayBuffer));
+}
+
+/**
+ * Two ExcelJS slips that stop Excel from opening or unfolding the card (LibreOffice does not mind):
+ * it writes <pageSetUpPr> before <outlinePr> (schema order is outlinePr first), and it puts
+ * collapsed="1" on the hidden detail rows and columns, where Excel wants it on the summary
+ * (the category row, the "Total consumption" column). Rewrite those bits of each sheet.
+ */
+async function fixSheetPropertiesOrder(buffer: Buffer): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(buffer);
+  let changed = false;
+  for (const name of Object.keys(zip.files)) {
+    if (!/^xl\/worksheets\/sheet\d+\.xml$/.test(name)) continue;
+    const xml = await zip.file(name)!.async("string");
+    const fixed = fixOutlineXml(xml);
+    if (fixed === xml) continue;
+    zip.file(name, fixed);
+    changed = true;
+  }
+  if (!changed) return buffer;
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+}
+
+const attr = (tag: string, key: string) => tag.match(new RegExp(`\\s${key}="([^"]*)"`))?.[1];
+const withoutCollapsed = (tag: string) => tag.replace(/\scollapsed="[^"]*"/, "");
+const addCollapsed = (tag: string) => tag.replace(/(\/?>)$/, ' collapsed="1"$1');
+
+export function fixOutlineXml(xml: string): string {
+  let out = xml.replace(/(<pageSetUpPr\b[^>]*\/>)(<outlinePr\b[^>]*\/>)/, "$2$1");
+
+  // Rows: the summary is the plain row just above a run of outlined rows.
+  const summaryRows = new Set<string>();
+  let prev: { r?: string; outlined: boolean } = { outlined: false };
+  for (const m of Array.from(out.matchAll(/<row\b[^>]*>/g))) {
+    const outlined = Number(attr(m[0], "outlineLevel") || 0) > 0;
+    if (outlined && !prev.outlined && prev.r) summaryRows.add(prev.r);
+    prev = { r: attr(m[0], "r"), outlined };
+  }
+  out = out.replace(/<row\b[^>]*>/g, (tag) => {
+    const clean = withoutCollapsed(tag);
+    return summaryRows.has(attr(clean, "r") || "") ? addCollapsed(clean) : clean;
+  });
+
+  // Columns: the summary is the column just left of a run of outlined columns.
+  const cols = Array.from(out.matchAll(/<col\b[^>]*\/>/g)).map((m) => ({
+    min: Number(attr(m[0], "min")),
+    max: Number(attr(m[0], "max")),
+    outlined: Number(attr(m[0], "outlineLevel") || 0) > 0,
+  }));
+  const summaryCols = new Set<number>();
+  cols.forEach((c, k) => {
+    const before = k > 0 ? cols[k - 1] : undefined;
+    if (c.outlined && !(before && before.outlined && before.max === c.min - 1)) summaryCols.add(c.min - 1);
+  });
+  out = out.replace(/<col\b[^>]*\/>/g, (tag) => {
+    const clean = withoutCollapsed(tag);
+    const min = Number(attr(clean, "min"));
+    const max = Number(attr(clean, "max"));
+    return Array.from(summaryCols).some((c) => c >= min && c <= max) ? addCollapsed(clean) : clean;
+  });
+  return out;
 }
 
 function writeCardSheet(
@@ -485,32 +619,51 @@ function writeCardSheet(
   model: StockCardModel,
   mode: StockCardMode,
   meta: StockCardMeta,
+  columns: StockCardColumn[],
   sheetName: string,
   heading: string
 ): void {
-  const ws = wb.addWorksheet(sheetName, {
-    views: [{ state: "frozen", xSplit: 2, ySplit: mode === "both" ? 5 : 4 }],
-    pageSetup: { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
-  });
+  const has = (c: StockCardColumn) => columns.includes(c);
+  const showMoney = mode !== "qty";
+  const byCategory = has("category");
+  const breakup = has("breakup") && model.destinations.length > 0;
 
+  // Fixed columns on the left.
+  const fixed: FixedCol[] = [{ header: "S.No", width: 7, item: (_r, n) => n }];
+  if (byCategory) fixed.push({ header: "Category", width: 18, item: (r) => r.category });
+  const nameCol = fixed.length + 1;
+  fixed.push({ header: "Item name", width: 40, item: (r) => r.name });
+  const rateCol = has("rate") && showMoney ? fixed.length + 1 : 0;
+  if (rateCol) fixed.push({ header: "Rate (₹ per unit)", width: 12, item: (r) => r.rate.rate || null });
+  const unitCol = has("unit") ? fixed.length + 1 : 0;
+  if (unitCol) fixed.push({ header: "Unit", width: 8, item: (r) => r.unit });
+
+  // Value columns: Opening, Purchase, Total consumption (+ breakup), Closing.
   const kinds: Array<"qty" | "amount"> = mode === "both" ? ["qty", "amount"] : [mode];
   const cols: ValueCol[] = [];
-  const pushPair = (group: ValueCol["group"], label: string, q: (r: StockCardRow) => number) => {
-    for (const kind of kinds) {
-      cols.push({ group, label, kind, value: kind === "qty" ? q : (r) => q(r) * r.rate.rate });
-    }
+  const pushPair = (group: ValueCol["group"], label: string, qty: (r: StockCardRow) => number, detail = false) => {
+    for (const kind of kinds) cols.push({ group, label, kind, qty, detail });
   };
-  pushPair("opening", "Opening", (r) => r.openingQty);
-  pushPair("purchase", "Purchase", (r) => r.purchaseQty);
-  for (const d of model.destinations) pushPair("consumption", d.label, (r) => r.out[d.key] || 0);
-  pushPair("consumption", "Total consumption", (r) => r.totalOutQty);
-  pushPair("closing", "Closing", (r) => r.closingQty);
+  if (has("opening")) pushPair("opening", "Opening", (r) => r.openingQty);
+  if (has("purchase")) pushPair("purchase", "Purchase", (r) => r.purchaseQty);
+  if (has("consumption")) pushPair("consumption", "Total consumption", (r) => r.totalOutQty);
+  if (breakup) for (const d of model.destinations) pushPair("consumption", d.label, (r) => r.out[d.key] || 0, true);
+  if (has("closing")) pushPair("closing", "Closing", (r) => r.closingQty);
+  const amountOf = (col: ValueCol, r: StockCardRow) => (col.kind === "qty" ? col.qty(r) : col.qty(r) * r.rate.rate);
 
-  const fixed = ["S.No", "Item name", "Category", "Unit"];
-  const showRate = mode !== "qty";
-  const tail = showRate ? ["Rate (₹ per unit)", "Rate source"] : [];
+  const tail = has("rateSource") && showMoney ? ["Rate source"] : [];
   const totalCols = fixed.length + cols.length + tail.length;
   const firstValueCol = fixed.length + 1;
+  const lastHeader = mode === "both" ? 5 : 4;
+
+  const ws = wb.addWorksheet(sheetName, {
+    views: [{ state: "frozen", xSplit: nameCol, ySplit: lastHeader }],
+    pageSetup: { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
+  });
+  // Outline: category rows sit above their items, "Total consumption" left of its breakup.
+  ws.properties.outlineProperties = { summaryBelow: false, summaryRight: false };
+  ws.properties.outlineLevelRow = byCategory ? 1 : 0;
+  ws.properties.outlineLevelCol = breakup ? 1 : 0;
 
   // Row 1: merged heading (the day, or the range). Row 2: what the numbers are.
   ws.mergeCells(1, 1, 1, totalCols);
@@ -524,39 +677,37 @@ function writeCardSheet(
   ws.mergeCells(2, 1, 2, totalCols);
   const sub = ws.getCell(2, 1);
   const modeText = mode === "qty" ? "Quantity only" : mode === "amount" ? "Amount (₹) only" : "Quantity and amount (₹)";
+  const hints = [
+    byCategory ? "+ on the left opens a category" : "",
+    breakup ? "+ above Total consumption opens the breakup" : "",
+  ].filter(Boolean);
   sub.value =
     `${modeText} · Closing = Opening + Purchase − Consumption` +
-    (showRate ? ` · Amounts at the software rate in force on ${formatDay(model.toDate)}` : "") +
+    (showMoney ? ` · Amounts at the software rate in force on ${formatDay(model.toDate)}` : "") +
+    (hints.length ? ` · ${hints.join(" · ")}` : "") +
     ` · Generated ${(meta.generatedAt || new Date()).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}` +
     (meta.generatedBy ? ` by ${meta.generatedBy}` : "");
   sub.font = { italic: true, size: 9, color: { argb: "FF475569" } };
-  sub.alignment = { horizontal: "center" };
+  sub.alignment = { horizontal: "center", wrapText: true };
+  ws.getRow(2).height = 26;
 
   // Header rows: 3 = group, 4 = destination / name, 5 = Qty / ₹ (both mode only).
   const hGroup = 3;
   const hName = 4;
-  const hKind = mode === "both" ? 5 : 4;
-  const lastHeader = hKind;
   const styleHead = (cell: ExcelJS.Cell, fill: string, bold = true) => {
     cell.font = { bold, size: 10 };
     cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
     cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: fill } };
     cell.border = { top: { style: "thin" }, bottom: { style: "thin" }, left: { style: "thin" }, right: { style: "thin" } };
   };
-
-  fixed.forEach((h, i) => {
-    ws.mergeCells(hGroup, i + 1, lastHeader, i + 1);
-    const c = ws.getCell(hGroup, i + 1);
-    c.value = h;
-    styleHead(c, SUB_FILL);
-  });
-  tail.forEach((h, i) => {
-    const col = fixed.length + cols.length + i + 1;
-    ws.mergeCells(hGroup, col, lastHeader, col);
+  const headAt = (col: number, text: string) => {
+    if (lastHeader > hGroup) ws.mergeCells(hGroup, col, lastHeader, col);
     const c = ws.getCell(hGroup, col);
-    c.value = h;
+    c.value = text;
     styleHead(c, SUB_FILL);
-  });
+  };
+  fixed.forEach((f, i) => headAt(i + 1, f.header));
+  tail.forEach((h, i) => headAt(fixed.length + cols.length + i + 1, h));
 
   const groupName: Record<ValueCol["group"], string> = {
     opening: "Opening",
@@ -571,16 +722,15 @@ function writeCardSheet(
     while (j + 1 < cols.length && cols[j + 1].group === cols[i].group) j++;
     const c1 = firstValueCol + i;
     const c2 = firstValueCol + j;
-    const isConsumption = cols[i].group === "consumption";
     // Opening / purchase / closing: the group name spans the name row too.
-    const bottom = isConsumption ? hGroup : hName;
+    const bottom = cols[i].group === "consumption" ? hGroup : hName;
     if (c2 > c1 || bottom > hGroup) ws.mergeCells(hGroup, c1, bottom, c2);
     const c = ws.getCell(hGroup, c1);
     c.value = groupName[cols[i].group];
     styleHead(c, GROUP_FILL[cols[i].group]);
     i = j + 1;
   }
-  // Destination names under "Consumption" (each spans Qty + ₹ in both mode).
+  // Names under "Consumption" (each spans Qty + ₹ in both mode).
   i = 0;
   while (i < cols.length) {
     let j = i;
@@ -590,81 +740,131 @@ function writeCardSheet(
       const c2 = firstValueCol + j;
       if (c2 > c1) ws.mergeCells(hName, c1, hName, c2);
       const c = ws.getCell(hName, c1);
-      const dest = model.destinations.find((d) => d.label === cols[i].label);
+      const dest = cols[i].detail ? model.destinations.find((d) => d.label === cols[i].label) : undefined;
       c.value = cols[i].label;
       if (dest) c.note = GROUP_LABEL[dest.group];
-      styleHead(c, GROUP_FILL.consumption, cols[i].label === "Total consumption");
+      styleHead(c, GROUP_FILL.consumption, !cols[i].detail);
     }
     i = j + 1;
   }
   if (mode === "both") {
     cols.forEach((col, k) => {
-      const c = ws.getCell(hKind, firstValueCol + k);
+      const c = ws.getCell(lastHeader, firstValueCol + k);
       c.value = col.kind === "qty" ? "Qty" : "₹";
       styleHead(c, GROUP_FILL[col.group], false);
     });
   }
 
   // Body.
-  let rowNo = lastHeader + 1;
-  model.rows.forEach((r, idx) => {
-    const values: Array<string | number | null> = [idx + 1, r.name, r.category, r.unit];
-    for (const col of cols) {
-      const v = col.value(r);
-      values.push(Math.abs(v) < 0.0005 ? null : col.kind === "qty" ? round(v) : Math.round(v * 100) / 100);
-    }
-    if (showRate) values.push(r.rate.rate || null, r.rate.source);
-    const row = ws.getRow(rowNo);
-    row.values = values;
+  const roundCell = (kind: "qty" | "amount", v: number) =>
+    Math.abs(v) < 0.0005 ? null : kind === "qty" ? round(v) : Math.round(v * 100) / 100;
+  const styleValues = (row: ExcelJS.Row, bold: boolean) => {
     cols.forEach((col, k) => {
       const cell = row.getCell(firstValueCol + k);
       cell.numFmt = col.kind === "qty" ? QTY_FMT : AMT_FMT;
-      if (col.group === "closing" || col.label === "Total consumption") cell.font = { bold: true };
+      if (bold || col.group === "closing" || (col.group === "consumption" && !col.detail)) cell.font = { bold: true };
     });
-    if (showRate) {
-      row.getCell(firstValueCol + cols.length).numFmt = "#,##0.00##";
-      const src = row.getCell(firstValueCol + cols.length + 1);
-      src.font = { size: 9, color: { argb: r.rate.warning ? "FFB45309" : "FF475569" } };
+  };
+  let rowNo = lastHeader + 1;
+
+  const writeItem = (r: StockCardRow, n: string, level: number) => {
+    const row = ws.getRow(rowNo++);
+    const values: Array<string | number | null> = fixed.map((f) => f.item(r, n));
+    for (const col of cols) values.push(roundCell(col.kind, amountOf(col, r)));
+    if (tail.length) values.push(r.rate.source);
+    row.values = values;
+    styleValues(row, false);
+    if (rateCol) row.getCell(rateCol).numFmt = "#,##0.00##";
+    if (tail.length) {
+      row.getCell(totalCols).font = { size: 9, color: { argb: r.rate.warning ? "FFB45309" : "FF475569" } };
     }
-    if (r.closingQty < -0.0001) row.getCell(2).font = { color: { argb: "FFB91C1C" }, bold: true };
-    rowNo++;
-  });
+    if (byCategory) row.getCell(2).font = { size: 9, color: { argb: "FF64748B" } };
+    if (r.closingQty < -0.0001) row.getCell(nameCol).font = { color: { argb: "FFB91C1C" }, bold: true };
+    if (level) {
+      row.outlineLevel = level;
+      row.hidden = true;
+    }
+  };
+
+  if (byCategory) {
+    const groups = new Map<string, StockCardRow[]>();
+    for (const r of model.rows) {
+      const list = groups.get(r.category) || [];
+      list.push(r);
+      groups.set(r.category, list);
+    }
+    Array.from(groups.entries()).forEach(([category, items], ci) => {
+      // Quantities only add up when every item in the category has the same unit.
+      const units = new Set(items.map((r) => r.unit));
+      const oneUnit = units.size === 1 ? items[0].unit : "";
+      const row = ws.getRow(rowNo++);
+      const values: Array<string | number | null> = fixed.map((f, k) => {
+        if (k === 0) return ci + 1;
+        if (k + 1 === nameCol) return `${items.length} item${items.length === 1 ? "" : "s"}`;
+        if (k + 1 === unitCol) return oneUnit || null;
+        if (f.header === "Category") return category;
+        return null;
+      });
+      for (const col of cols) {
+        if (col.kind === "qty" && !oneUnit) {
+          values.push(null);
+          continue;
+        }
+        values.push(roundCell(col.kind, items.reduce((s, r) => s + amountOf(col, r), 0)));
+      }
+      if (tail.length) values.push(null);
+      row.values = values;
+      styleValues(row, true);
+      for (let c = 1; c <= totalCols; c++) {
+        const cell = row.getCell(c);
+        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: CATEGORY_FILL } };
+        cell.border = { top: { style: "thin", color: { argb: "FFCBD5E1" } } };
+      }
+      row.getCell(1).font = { bold: true };
+      row.getCell(2).font = { bold: true };
+      row.getCell(nameCol).font = { italic: true, size: 9, color: { argb: "FF64748B" } };
+      items.forEach((r, k) => writeItem(r, `${ci + 1}.${k + 1}`, 1));
+    });
+  } else {
+    model.rows.forEach((r, idx) => writeItem(r, String(idx + 1), 0));
+  }
 
   // Amount totals (quantities in different units cannot be added up).
   if (mode !== "qty" && model.rows.length) {
     const row = ws.getRow(rowNo);
-    row.getCell(2).value = "Total (₹)";
-    row.getCell(2).font = { bold: true };
+    row.getCell(nameCol).value = "Total (₹)";
+    row.getCell(nameCol).font = { bold: true };
     cols.forEach((col, k) => {
       if (col.kind !== "amount") return;
-      const total = model.rows.reduce((n, r) => n + col.value(r), 0);
+      const total = model.rows.reduce((n, r) => n + amountOf(col, r), 0);
       const cell = row.getCell(firstValueCol + k);
       cell.value = Math.round(total * 100) / 100;
       cell.numFmt = AMT_FMT;
       cell.font = { bold: true };
     });
-    row.eachCell((c) => {
-      c.border = { top: { style: "double" } };
-    });
+    for (let c = 1; c <= totalCols; c++) row.getCell(c).border = { top: { style: "double" } };
     rowNo++;
   }
 
-  // Column widths.
-  ws.getColumn(1).width = 6;
-  ws.getColumn(2).width = 40;
-  ws.getColumn(3).width = 18;
-  ws.getColumn(4).width = 8;
-  cols.forEach((col, k) => {
-    ws.getColumn(firstValueCol + k).width = col.kind === "qty" ? 11 : 13;
+  // Column widths; the breakup columns start folded under "Total consumption".
+  fixed.forEach((f, k) => {
+    ws.getColumn(k + 1).width = f.width;
   });
-  if (showRate) {
-    ws.getColumn(firstValueCol + cols.length).width = 12;
-    ws.getColumn(firstValueCol + cols.length + 1).width = 58;
-  }
+  cols.forEach((col, k) => {
+    const column = ws.getColumn(firstValueCol + k);
+    // Total consumption a touch wider: its own <col> entry, so only it carries the + button state.
+    const isTotal = col.group === "consumption" && !col.detail;
+    column.width = (col.kind === "qty" ? 11 : 13) + (isTotal ? 1 : 0);
+    if (col.detail) {
+      column.outlineLevel = 1;
+      column.hidden = true;
+    }
+  });
+  if (tail.length) ws.getColumn(totalCols).width = 58;
   ws.autoFilter = { from: { row: lastHeader, column: 1 }, to: { row: lastHeader, column: totalCols } };
 }
 
-function writeNotesSheet(wb: ExcelJS.Workbook, model: StockCardModel, mode: StockCardMode): void {
+function writeNotesSheet(wb: ExcelJS.Workbook, model: StockCardModel, mode: StockCardMode, columns: StockCardColumn[]): void {
   // Notes sheet: how to read the card.
   const notes = wb.addWorksheet("Notes");
   const t = stockCardTotals(model);
@@ -672,11 +872,26 @@ function writeNotesSheet(wb: ExcelJS.Workbook, model: StockCardModel, mode: Stoc
     ["Card", stockCardTitle(model)],
     ["Items", t.items],
     ["Items with negative closing (red)", t.negativeItems],
-    ["Opening", "Stock at the start of the first day (last opening count rolled forward)."],
-    ["Consumption", "Everything issued out of the store, split by where it went: kitchen meals, departments, sister concerns and clients, other."],
-    ["Rate", "Software rate from Ingredients → date-wise rate, converted to the stock unit using the pack size."],
-    ["Rate source", "The period that rate is valid for (from date – next rate date, or till now) and when it was last changed. Orange = not a software rate, or units need checking."],
+    ["Columns", ["Item name", ...columns.map((c) => STOCK_CARD_COLUMN_LABEL[c])].join(", ")],
   ];
+  if (columns.includes("category")) {
+    lines.push([
+      "Categories",
+      "Rows are grouped by GP. Each category row shows its totals; click + on the left (or the 2 button at the top left) to see the items. Quantities are added up only when every item in the category has the same unit; ₹ always adds up.",
+    ]);
+  }
+  if (columns.includes("breakup")) {
+    lines.push([
+      "Consumption breakup",
+      "Click + above Total consumption (or the 2 button above the row numbers) to see where it went: kitchen meals, departments, sister concerns and clients, other.",
+    ]);
+  }
+  lines.push(
+    ["Opening", "Stock at the start of the first day (last opening count rolled forward)."],
+    ["Consumption", "Everything issued out of the store."],
+    ["Rate", "Software rate from Ingredients → date-wise rate, converted to the stock unit using the pack size."],
+    ["Rate source", "The period that rate is valid for (from date – next rate date, or till now) and when it was last changed. Orange = not a software rate, or units need checking."]
+  );
   if (model.days?.length) {
     lines.push(
       ["Sheets", `Summary = the whole range (opening of the first day, closing of the last day). Then one sheet per day, ${model.days.length} in all, in the same layout.`],
@@ -695,6 +910,7 @@ function writeNotesSheet(wb: ExcelJS.Workbook, model: StockCardModel, mode: Stoc
     const row = notes.getRow(n + 1);
     row.values = [k, v];
     row.getCell(1).font = { bold: true };
+    row.getCell(2).alignment = { wrapText: true, vertical: "top" };
     if (typeof v === "number" && k.includes("₹")) row.getCell(2).numFmt = AMT_FMT;
   });
   notes.getColumn(1).width = 34;

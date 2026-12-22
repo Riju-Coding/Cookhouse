@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import ExcelJS from "exceljs";
+import JSZip from "jszip";
 import {
   buildStockCardModel,
   buildStockCardWorkbook,
+  fixOutlineXml,
+  normaliseStockCardColumns,
+  STOCK_CARD_DEFAULT_COLUMNS,
   stockCardDestinationFor,
   stockCardFileName,
   stockCardRate,
@@ -22,11 +26,17 @@ const dal: any = {
     { id: "b", effectiveDate: "2026-12-15", price: 4500, unit: "bag", packNetQty: 30, packNetUnit: "Kg", updatedAt: "2026-12-14T10:00:00Z" },
   ],
 };
-const paneer: any = { id: "paneer", name: "Paneer-Fresh", templateId: "t_dairy", u1: "Kg", priceUnit: "Kg", price: 380, updatedAt: "2026-12-01T05:00:00Z" };
+const gps = [
+  { id: "gp_pulses", name: "Pulses GP" },
+  { id: "gp_dairy", name: "Dairy GP" },
+];
+dal.gpId = "gp_pulses";
+const paneer: any = { id: "paneer", gpId: "gp_dairy", name: "Paneer-Fresh", templateId: "t_dairy", u1: "Kg", priceUnit: "Kg", price: 380, updatedAt: "2026-12-01T05:00:00Z" };
 const salt: any = { id: "salt", name: "Salt-1kg-pkt", templateId: "t_dry", u1: "Kg" };
+const curdCup: any = { id: "curd", gpId: "gp_dairy", name: "Curd Cup-100g", templateId: "t_dairy", u1: "Pcs", priceUnit: "Pcs", price: 10 };
 
 const base = {
-  ingredients: [dal, paneer, salt],
+  ingredients: [dal, paneer, salt, curdCup],
   templates: [
     { id: "t_pulses", name: "Pulses" },
     { id: "t_dairy", name: "Dairy" },
@@ -36,10 +46,12 @@ const base = {
   departments: [{ id: "d1", name: "Sweet Kitchen", sortOrder: 2 }, { id: "d2", name: "Bakery Kitchen", sortOrder: 3 }] as any[],
   snapshots: [
     { effectiveDate: "2026-12-10", ingredientId: "dal", ingredientName: "Arhar Dal", unit: "Kg", openingQty: 100, rate: 140, openingAmount: 14000 },
+    { effectiveDate: "2026-12-10", ingredientId: "curd", ingredientName: "Curd Cup", unit: "Pcs", openingQty: 0, rate: 10, openingAmount: 0 },
     { effectiveDate: "2026-12-10", ingredientId: "salt", ingredientName: "Salt", unit: "Kg", openingQty: 20, rate: 22, openingAmount: 440 },
   ] as any[],
   purchases: [
     { id: "p1", date: "2026-12-10", ingredientId: "paneer", ingredientName: "Paneer", unit: "Kg", qty: 40, rate: 370, amount: 14800 },
+    { id: "p2", date: "2026-12-10", ingredientId: "curd", ingredientName: "Curd Cup", unit: "Pcs", qty: 50, rate: 10, amount: 500 },
   ] as any[],
   consumptions: [] as any[],
   issues: [
@@ -119,8 +131,8 @@ describe("stock daily card: model", () => {
     const paneerRow = model.rows.find((r) => r.ingredientId === "paneer")!;
     expect(paneerRow.closingQty).toBe(23);
     const t = stockCardTotals(model);
-    expect(t.items).toBe(3);
-    expect(t.closingAmount).toBeCloseTo(80 * 140 + 23 * 380 + 20 * 22, 2);
+    expect(t.items).toBe(4);
+    expect(t.closingAmount).toBeCloseTo(80 * 140 + 23 * 380 + 20 * 22 + 50 * 10, 2);
   });
 
   it("names columns from the issue target", () => {
@@ -138,40 +150,101 @@ describe("stock daily card: model", () => {
 });
 
 describe("stock daily card: workbook", () => {
-  const load = async (buf: Buffer) => {
+  const open = async (buf: Buffer) => {
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buf as any);
-    return wb.getWorksheet("Stock card")!;
+    return wb;
+  };
+  const day = () => buildStockCardModel({ ...base, gps, fromDate: "2026-12-10", toDate: "2026-12-10" });
+  const findRow = (ws: ExcelJS.Worksheet, col: number, text: string) => {
+    for (let r = 1; r <= ws.rowCount; r++) if (ws.getRow(r).getCell(col).value === text) return ws.getRow(r);
+    throw new Error(`no row with ${text}`);
   };
 
-  it("both mode: merged day heading, group headers, qty/₹ pairs and rate source", async () => {
-    const model = buildStockCardModel({ ...base, fromDate: "2026-12-10", toDate: "2026-12-10" });
-    const ws = await load(await buildStockCardWorkbook(model, "both"));
+  it("default: S.No, Category, Item, Rate, Unit, Opening, Purchase, Total consumption (+ breakup), Closing", async () => {
+    const model = day();
+    const ws = (await open(await buildStockCardWorkbook(model, "both"))).getWorksheet("Stock card")!;
     expect(String(ws.getCell("A1").value)).toContain("Daily Stock Card · 10 Dec 2026 (Thursday)");
     expect(ws.getCell("A1").isMerged).toBe(true);
-    expect(ws.getCell(3, 5).value).toBe("Opening");
-    expect(ws.getCell(5, 5).value).toBe("Qty");
-    expect(ws.getCell(5, 6).value).toBe("₹");
+    const head = [1, 2, 3, 4, 5].map((c) => ws.getCell(3, c).value);
+    expect(head).toEqual(["S.No", "Category", "Item name", "Rate (₹ per unit)", "Unit"]);
+    expect(ws.getCell(3, 6).value).toBe("Opening");
+    expect(ws.getCell(3, 8).value).toBe("Purchase");
+    expect(ws.getCell(3, 10).value).toBe("Consumption");
+    expect(ws.getCell(4, 10).value).toBe("Total consumption");
+    expect(ws.getCell(5, 6).value).toBe("Qty");
+    expect(ws.getCell(5, 7).value).toBe("₹");
     const header4 = ws.getRow(4).values as any[];
     expect(header4).toContain("Food Sauda");
-    expect(header4).toContain("Total consumption");
-    const lastCol = ws.columnCount;
-    expect(ws.getCell(3, lastCol).value).toBe("Rate source");
-    const dalRow = ws.getRow(6 + model.rows.findIndex((r) => r.ingredientId === "dal"));
-    expect(dalRow.getCell(2).value).toBe("Arhar Dal-Serve-30kg-bag");
-    expect(String(dalRow.getCell(lastCol).value)).toContain("Date-wise rate");
+    // Breakup sits right after the total, before Closing.
+    expect(header4.indexOf("Food Sauda")).toBeGreaterThan(header4.indexOf("Total consumption"));
+    expect(header4.indexOf("Food Sauda")).toBeLessThan(header4.indexOf("Closing"));
+    expect(ws.getCell(3, ws.columnCount - 1).value).toBe("Closing");
+    expect(header4).not.toContain("Rate source");
   });
 
-  it("qty mode has no rate columns and no ₹ total row", async () => {
-    const model = buildStockCardModel({ ...base, fromDate: "2026-12-10", toDate: "2026-12-10" });
-    const ws = await load(await buildStockCardWorkbook(model, "qty"));
-    const headers = [...(ws.getRow(3).values as any[]), ...(ws.getRow(4).values as any[])];
-    expect(headers).not.toContain("Rate source");
+  it("rows fold under GP categories and the breakup folds under Total consumption", async () => {
+    const model = day();
+    const ws = (await open(await buildStockCardWorkbook(model, "both"))).getWorksheet("Stock card")!;
+    // Category row: totals, open; items below it: grouped and hidden.
+    const pulses = findRow(ws, 2, "Pulses GP");
+    expect(pulses.getCell(1).value).toBe(3);
+    expect(pulses.getCell(3).value).toBe("1 item");
+    expect(pulses.hidden).toBe(false);
+    const dalRow = findRow(ws, 3, "Arhar Dal-Serve-30kg-bag");
+    expect(dalRow.getCell(1).value).toBe("3.1");
+    expect(dalRow.outlineLevel).toBe(1);
+    expect(dalRow.hidden).toBe(true);
+    // Same unit in the category: qty adds up; closing 80 kg.
+    expect(pulses.getCell(5).value).toBe("Kg");
+    expect(pulses.getCell(ws.columnCount - 1).value).toBe(80);
+    // Mixed units (Kg + Pcs) in one category: no qty total, ₹ total still there.
+    const dairy = findRow(ws, 2, "Dairy GP");
+    expect(dairy.getCell(5).value).toBeNull();
+    expect(dairy.getCell(6).value).toBeNull();
+    expect(dairy.getCell(3).value).toBe("2 items");
+    expect(dairy.getCell(ws.columnCount).value).toBeCloseTo(28 * 380 + 50 * 10, 2);
+    // An item with no GP falls back to its template.
+    expect(findRow(ws, 2, "Dry store").getCell(1).value).toBe(2);
+    // Breakup columns are grouped and hidden; the total is not.
+    expect(ws.getColumn(10).hidden).toBe(false);
+    expect(ws.getColumn(12).outlineLevel).toBe(1);
+    expect(ws.getColumn(12).hidden).toBe(true);
+    expect(ws.properties.outlineProperties).toMatchObject({ summaryBelow: false, summaryRight: false });
+  });
+
+  it("keeps only the chosen columns; no category = flat list", async () => {
+    const model = day();
+    const ws = (
+      await open(await buildStockCardWorkbook(model, "qty", {}, ["unit", "opening", "consumption", "closing"]))
+    ).getWorksheet("Stock card")!;
+    const headers = [...(ws.getRow(3).values as any[]), ...(ws.getRow(4).values as any[])].filter(Boolean);
+    expect(new Set(headers)).toEqual(new Set(["S.No", "Item name", "Unit", "Opening", "Consumption", "Total consumption", "Closing"]));
     expect(ws.rowCount).toBe(4 + model.rows.length);
+    expect(ws.getRow(5).getCell(1).value).toBe("1");
+    expect(ws.getRow(5).hidden).toBe(false);
+  });
+
+  it("qty mode never shows rates even if chosen", async () => {
+    const ws = (await open(await buildStockCardWorkbook(day(), "qty", {}, ["rate", "rateSource", "closing"]))).getWorksheet(
+      "Stock card"
+    )!;
+    const headers = [...(ws.getRow(3).values as any[]), ...(ws.getRow(4).values as any[])];
+    expect(headers).not.toContain("Rate (₹ per unit)");
+    expect(headers).not.toContain("Rate source");
+  });
+
+  it("rate source when chosen, with the date-wise period", async () => {
+    const model = day();
+    const ws = (await open(await buildStockCardWorkbook(model, "amount", {}, ["rate", "closing", "rateSource"]))).getWorksheet(
+      "Stock card"
+    )!;
+    expect(ws.getCell(3, ws.columnCount).value).toBe("Rate source");
+    expect(String(findRow(ws, 2, "Arhar Dal-Serve-30kg-bag").getCell(ws.columnCount).value)).toContain("Date-wise rate");
   });
 
   it("a range gets a Summary sheet plus one sheet per day in the same layout", async () => {
-    const model = buildStockCardModel({ ...base, fromDate: "2026-12-10", toDate: "2026-12-11" });
+    const model = buildStockCardModel({ ...base, gps, fromDate: "2026-12-10", toDate: "2026-12-11" });
     expect(model.days?.map((d) => d.fromDate)).toEqual(["2026-12-10", "2026-12-11"]);
     // Day 2 opens with day 1's closing.
     const p1 = model.days![0].rows.find((r) => r.ingredientId === "paneer")!;
@@ -179,8 +252,7 @@ describe("stock daily card: workbook", () => {
     expect(p2.openingQty).toBe(p1.closingQty);
     expect(p2.out["client:sbi"]).toBe(5);
 
-    const wb = new ExcelJS.Workbook();
-    await wb.xlsx.load((await buildStockCardWorkbook(model, "both")) as any);
+    const wb = await open(await buildStockCardWorkbook(model, "both"));
     expect(wb.worksheets.map((w) => w.name)).toEqual(["Summary", "10 Dec Thu", "11 Dec Fri", "Notes"]);
     const summary = wb.getWorksheet("Summary")!;
     const day1 = wb.getWorksheet("10 Dec Thu")!;
@@ -191,11 +263,32 @@ describe("stock daily card: workbook", () => {
     expect(day1.getRow(4).values as any[]).toContain("SBI");
   });
 
+  it("writes sheet XML Excel accepts: outlinePr first, collapsed on the category row and total column", async () => {
+    const xml =
+      '<sheetPr><pageSetUpPr fitToPage="1"/><outlinePr summaryBelow="0" summaryRight="0"/></sheetPr>' +
+      '<cols><col min="5" max="6" width="11"/><col min="7" max="7" width="12"/>' +
+      '<col min="8" max="9" width="11" hidden="1" outlineLevel="1" collapsed="1"/><col min="10" max="10" width="11"/></cols>' +
+      '<row r="6" spans="1:9"><c/></row><row r="7" hidden="1" outlineLevel="1" collapsed="1"><c/></row>' +
+      '<row r="8" hidden="1" outlineLevel="1" collapsed="1"><c/></row><row r="9"><c/></row>';
+    const out = fixOutlineXml(xml);
+    expect(out).toContain('<sheetPr><outlinePr summaryBelow="0" summaryRight="0"/><pageSetUpPr fitToPage="1"/></sheetPr>');
+    expect(out).toContain('<row r="6" spans="1:9" collapsed="1">');
+    expect(out).toContain('<row r="7" hidden="1" outlineLevel="1">');
+    expect(out).toContain('<row r="9">');
+    expect(out).toContain('<col min="7" max="7" width="12" collapsed="1"/>');
+    expect(out).toContain('<col min="8" max="9" width="11" hidden="1" outlineLevel="1"/>');
+    expect(out).toContain('<col min="5" max="6" width="11"/>');
+    // The real file too.
+    const zip = await JSZip.loadAsync(await buildStockCardWorkbook(day(), "both"));
+    const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+    expect(sheet).toMatch(/<outlinePr[^>]*\/><pageSetUpPr/);
+    expect(sheet).not.toMatch(/<row [^>]*outlineLevel="1"[^>]*collapsed/);
+  });
+
   it("a single day has no day sheets", async () => {
-    const model = buildStockCardModel({ ...base, fromDate: "2026-12-10", toDate: "2026-12-10" });
+    const model = day();
     expect(model.days).toBeUndefined();
-    const wb = new ExcelJS.Workbook();
-    await wb.xlsx.load((await buildStockCardWorkbook(model, "qty")) as any);
+    const wb = await open(await buildStockCardWorkbook(model, "qty"));
     expect(wb.worksheets.map((w) => w.name)).toEqual(["Stock card", "Notes"]);
   });
 });
@@ -206,11 +299,19 @@ describe("stock daily card: input checks", () => {
       fromDate: "2026-12-10",
       toDate: "2026-12-10",
       mode: "qty",
+      columns: STOCK_CARD_DEFAULT_COLUMNS,
     });
     expect(() => parseStockCardRequest({ fromDate: "2026-02-30" })).toThrow();
     expect(() => parseStockCardRequest({ fromDate: "2026-12-10", toDate: "2026-12-09" })).toThrow();
     expect(() => parseStockCardRequest({ fromDate: "2026-11-01", toDate: "2026-12-10" })).toThrow();
     expect(() => parseStockCardRequest({ fromDate: "2026-12-10", mode: "everything" })).toThrow();
+  });
+
+  it("cleans the column choice: fixed order, breakup brings the total, needs a value column", () => {
+    expect(normaliseStockCardColumns("closing,category,junk")).toEqual(["category", "closing"]);
+    expect(normaliseStockCardColumns(["breakup"])).toEqual(["consumption", "breakup"]);
+    expect(normaliseStockCardColumns(undefined)).toEqual(STOCK_CARD_DEFAULT_COLUMNS);
+    expect(() => parseStockCardRequest({ fromDate: "2026-12-10", columns: "category,rate" })).toThrow(/Opening/);
   });
 
   it("cleans recipients and rejects invalid addresses", () => {

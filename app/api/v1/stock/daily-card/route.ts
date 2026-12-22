@@ -14,9 +14,9 @@ export const runtime = "nodejs";
 
 /**
  * Daily stock card (ENG-0023).
- * GET ?view=file&fromDate=&toDate=&mode=qty|amount|both → Excel download
+ * GET ?view=file&fromDate=&toDate=&mode=qty|amount|both&columns=category,rate,… → Excel download
  * GET ?view=recipients | schedule
- * POST { action: SEND, fromDate, toDate, mode, recipients, note } | { action: SCHEDULE, enabled, recipients, mode }
+ * POST { action: SEND, fromDate, toDate, mode, columns, recipients, note } | { action: SCHEDULE, enabled, recipients, mode, columns }
  */
 export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, caller }) => {
   if (!caller) throw new UnauthorizedError("Authentication required");
@@ -24,7 +24,12 @@ export const GET = withLegacyIamHandler({ requireAuth: true }, async ({ req, cal
   const view = p.get("view") || "file";
   switch (view) {
     case "file": {
-      const request = parseStockCardRequest({ fromDate: p.get("fromDate"), toDate: p.get("toDate"), mode: p.get("mode") });
+      const request = parseStockCardRequest({
+        fromDate: p.get("fromDate"),
+        toDate: p.get("toDate"),
+        mode: p.get("mode"),
+        columns: p.get("columns") ?? undefined,
+      });
       const card = await generateStockCardForCaller(caller, request);
       return new NextResponse(new Uint8Array(card.buffer), {
         status: 200,

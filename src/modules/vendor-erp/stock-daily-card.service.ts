@@ -13,10 +13,13 @@ import { assertStockViewer, STOCK_VIEW_PERMISSIONS } from "./stock-access";
 import {
   buildStockCardModel,
   buildStockCardWorkbook,
+  hasStockCardValueColumn,
+  normaliseStockCardColumns,
   stockCardFileName,
   stockCardTitle,
   stockCardTotals,
   STOCK_CARD_MODES,
+  type StockCardColumn,
   type StockCardMode,
   type StockCardTotals,
 } from "./stock-daily-card";
@@ -30,12 +33,15 @@ export interface StockCardRequest {
   fromDate: string;
   toDate: string;
   mode: StockCardMode;
+  /** Columns to show; S.No and Item name are always there. */
+  columns: StockCardColumn[];
 }
 
 export interface StockCardSchedule {
   enabled: boolean;
   recipients: string[];
   mode: StockCardMode;
+  columns: StockCardColumn[];
   updatedBy?: string;
   updatedAt?: string;
   lastSentDate?: string;
@@ -50,7 +56,20 @@ function isRealDate(s: string): boolean {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
 
-export function parseStockCardRequest(raw: { fromDate?: unknown; toDate?: unknown; mode?: unknown }): StockCardRequest {
+export function parseStockCardColumns(raw: unknown): StockCardColumn[] {
+  const columns = normaliseStockCardColumns(raw);
+  if (!hasStockCardValueColumn(columns)) {
+    throw new ValidationError("Choose at least one of Opening, Purchase, Consumption or Closing.");
+  }
+  return columns;
+}
+
+export function parseStockCardRequest(raw: {
+  fromDate?: unknown;
+  toDate?: unknown;
+  mode?: unknown;
+  columns?: unknown;
+}): StockCardRequest {
   const fromDate = String(raw.fromDate || "").trim();
   const toDate = String(raw.toDate || fromDate).trim();
   if (!isRealDate(fromDate)) throw new ValidationError("Choose a valid date.");
@@ -60,7 +79,7 @@ export function parseStockCardRequest(raw: { fromDate?: unknown; toDate?: unknow
   if (days > STOCK_CARD_MAX_DAYS) throw new ValidationError(`Choose at most ${STOCK_CARD_MAX_DAYS} days.`);
   const mode = String(raw.mode || "both") as StockCardMode;
   if (!STOCK_CARD_MODES.includes(mode)) throw new ValidationError("Mode must be qty, amount or both.");
-  return { fromDate, toDate, mode };
+  return { fromDate, toDate, mode, columns: parseStockCardColumns(raw.columns) };
 }
 
 export function parseRecipients(raw: unknown): string[] {
@@ -100,10 +119,24 @@ export interface GeneratedStockCard {
   days?: number;
 }
 
+/** GP names (Ingredients → GP): the card's categories. */
+async function loadGps(): Promise<Array<{ id: string; name: string }>> {
+  await ensureCoreDbReady();
+  return withSystemTx(async (client) => {
+    const res = await client.query<{ id: string; name: string }>(
+      `SELECT legacy_fs_id AS id, coalesce(nullif(payload->>'name', ''), name) AS name
+         FROM erp_catalog.legacy_catalog_entities WHERE entity_type = 'gps'`
+    );
+    return res.rows.filter((r) => r.id && r.name);
+  });
+}
+
 async function generate(req: StockCardRequest, generatedBy?: string): Promise<GeneratedStockCard> {
   // Fresh data: a card is a record that gets sent around, so never build it from a stale cache.
   const { dataset } = await getCachedStockWorkspace(true);
+  const gps = await loadGps();
   const model = buildStockCardModel({
+    gps,
     ingredients: dataset.ingredients,
     templates: dataset.templates,
     suppliers: dataset.suppliers,
@@ -115,11 +148,12 @@ async function generate(req: StockCardRequest, generatedBy?: string): Promise<Ge
     fromDate: req.fromDate,
     toDate: req.toDate,
   });
-  const buffer = await buildStockCardWorkbook(model, req.mode, {
-    organisation: "Cookhouse",
-    generatedAt: new Date(),
-    generatedBy,
-  });
+  const buffer = await buildStockCardWorkbook(
+    model,
+    req.mode,
+    { organisation: "Cookhouse", generatedAt: new Date(), generatedBy },
+    req.columns
+  );
   return { buffer, fileName: stockCardFileName(model), title: stockCardTitle(model), totals: stockCardTotals(model), days: model.days?.length || 1 };
 }
 
@@ -278,6 +312,7 @@ async function readSchedule(): Promise<StockCardSchedule> {
     enabled: Boolean(row?.enabled),
     recipients: Array.isArray(row?.recipients) ? row!.recipients : [],
     mode: STOCK_CARD_MODES.includes(row?.mode as StockCardMode) ? (row!.mode as StockCardMode) : "both",
+    columns: normaliseStockCardColumns(row?.columns),
     updatedBy: row?.updatedBy,
     updatedAt: row?.updatedAt,
     lastSentDate: row?.lastSentDate,
@@ -300,12 +335,12 @@ export async function getStockCardSchedule(caller: LegacyCallerContext): Promise
   const canSend = canSendStockCard(caller);
   const s = await readSchedule();
   // Recipient addresses are only shown to people who can change them.
-  return canSend ? { ...s, canSend } : { enabled: s.enabled, recipients: [], mode: s.mode, canSend };
+  return canSend ? { ...s, canSend } : { enabled: s.enabled, recipients: [], mode: s.mode, columns: s.columns, canSend };
 }
 
 export async function saveStockCardSchedule(
   caller: LegacyCallerContext,
-  raw: { enabled?: unknown; recipients?: unknown; mode?: unknown }
+  raw: { enabled?: unknown; recipients?: unknown; mode?: unknown; columns?: unknown }
 ): Promise<StockCardSchedule> {
   assertCanSend(caller);
   const current = await readSchedule();
@@ -314,11 +349,13 @@ export async function saveStockCardSchedule(
   if (enabled && !recipients.length) throw new ValidationError("Add at least one recipient for the daily email.");
   const mode = String(raw.mode || current.mode) as StockCardMode;
   if (!STOCK_CARD_MODES.includes(mode)) throw new ValidationError("Mode must be qty, amount or both.");
+  const columns = raw.columns === undefined ? current.columns : parseStockCardColumns(raw.columns);
   const next: StockCardSchedule = {
     ...current,
     enabled,
     recipients,
     mode,
+    columns,
     updatedBy: callerLabel(caller),
     updatedAt: new Date().toISOString(),
   };
@@ -337,7 +374,7 @@ export async function runScheduledStockCard(): Promise<{ status: string; date?: 
   if (!schedule.enabled || !schedule.recipients.length) return { status: "off" };
   const date = istDate(-1);
   if (schedule.lastSentDate === date) return { status: "already_sent", date };
-  const card = await generate({ fromDate: date, toDate: date, mode: schedule.mode }, "Daily schedule");
+  const card = await generate({ fromDate: date, toDate: date, mode: schedule.mode, columns: schedule.columns }, "Daily schedule");
   const result = await mailCard(card, schedule.mode, schedule.recipients, { sender: "the daily schedule" });
   const sent = result.status === "SENT";
   await writeSchedule({
