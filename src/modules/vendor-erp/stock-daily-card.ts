@@ -513,6 +513,8 @@ const GROUP_FILL: Record<string, string> = {
   closing: "FFF3E8FD",
 };
 const QTY_FMT = "#,##0.###;[Red]-#,##0.###;\"-\"";
+/** Whole quantities: no trailing "." (Excel shows "25,135." with the decimal format). */
+const QTY_INT_FMT = "#,##0;[Red]-#,##0;\"-\"";
 const AMT_FMT = "₹#,##,##0.00;[Red]-₹#,##,##0.00;\"-\"";
 
 interface ValueCol {
@@ -761,7 +763,8 @@ function writeCardSheet(
   const styleValues = (row: ExcelJS.Row, bold: boolean) => {
     cols.forEach((col, k) => {
       const cell = row.getCell(firstValueCol + k);
-      cell.numFmt = col.kind === "qty" ? QTY_FMT : AMT_FMT;
+      cell.numFmt =
+        col.kind === "amount" ? AMT_FMT : typeof cell.value === "number" && Number.isInteger(cell.value) ? QTY_INT_FMT : QTY_FMT;
       if (bold || col.group === "closing" || (col.group === "consumption" && !col.detail)) cell.font = { bold: true };
     });
   };
@@ -854,7 +857,8 @@ function writeCardSheet(
     const column = ws.getColumn(firstValueCol + k);
     // Total consumption a touch wider: its own <col> entry, so only it carries the + button state.
     const isTotal = col.group === "consumption" && !col.detail;
-    column.width = (col.kind === "qty" ? 11 : 13) + (isTotal ? 1 : 0);
+    // ₹ columns fit a negative lakh/crore figure such as -₹10,82,403.25 (no "####").
+    column.width = (col.kind === "qty" ? 11 : 16) + (isTotal ? 1 : 0);
     if (col.detail) {
       column.outlineLevel = 1;
       column.hidden = true;
