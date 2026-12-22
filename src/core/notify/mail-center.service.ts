@@ -208,13 +208,13 @@ export async function loadVendorClientLinks(tx: SqlClient): Promise<VendorClient
   return links;
 }
 
-function viewerFor(ctx: TenantContext, directory: DirectoryPerson[]): MailViewer {
+export function viewerFor(ctx: TenantContext, directory: DirectoryPerson[]): MailViewer {
   const me = directory.find((p) => p.userId === ctx.userId);
   const membership = me?.memberships.find((m) => m.orgId === ctx.tenantId);
   return { userId: ctx.userId, orgId: ctx.tenantId, orgType: ctx.orgType, companyOrgIds: membership?.companyOrgIds ?? [] };
 }
 
-async function visibleDirectory(tx: SqlClient, ctx: TenantContext) {
+export async function visibleDirectory(tx: SqlClient, ctx: TenantContext) {
   const [directory, links] = [await loadDirectory(tx), await loadVendorClientLinks(tx)];
   const viewer = viewerFor(ctx, directory);
   return { all: directory, visible: visiblePeople(viewer, directory, links), viewer };
@@ -222,7 +222,7 @@ async function visibleDirectory(tx: SqlClient, ctx: TenantContext) {
 
 // ─── Context values (links, sender, release) ────────────────────────────────
 
-interface ReleaseInfo {
+export interface ReleaseInfo {
   id: string;
   number: string;
   title: string;
@@ -231,7 +231,7 @@ interface ReleaseInfo {
   status: string;
 }
 
-async function currentRelease(tx: SqlClient, releaseId?: string): Promise<ReleaseInfo | null> {
+export async function currentRelease(tx: SqlClient, releaseId?: string): Promise<ReleaseInfo | null> {
   const row = (
     await tx.query<{ id: string; release_number: string; title: string; notes: string | null; testing_url: string | null; status: string }>(
       `SELECT id, release_number, title, notes, testing_url, status FROM devops.releases
@@ -267,14 +267,14 @@ function todayIst(): string {
   return new Date().toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric" });
 }
 
-interface Sender {
+export interface Sender {
   userId: string | null;
   name: string;
   email: string | null;
   orgName: string;
 }
 
-async function senderFor(tx: SqlClient, userId: string | null, tenantId: string | null): Promise<Sender> {
+export async function senderFor(tx: SqlClient, userId: string | null, tenantId: string | null): Promise<Sender> {
   const row = userId
     ? (
         await tx.query<{ full_name: string; email: string | null; org: string | null }>(
@@ -287,7 +287,7 @@ async function senderFor(tx: SqlClient, userId: string | null, tenantId: string 
   return { userId, name: row?.full_name ?? "Cookhouse IT Team", email: row?.email ?? null, orgName: row?.org ?? "INhouseFM" };
 }
 
-function sharedValues(sender: Sender, release: ReleaseInfo | null): MailValues {
+export function sharedValues(sender: Sender, release: ReleaseInfo | null): MailValues {
   const base = baseUrl();
   return {
     app_name: APP_NAME,
@@ -305,7 +305,7 @@ function sharedValues(sender: Sender, release: ReleaseInfo | null): MailValues {
   };
 }
 
-function recipientValues(p: { name: string; email: string; memberships?: DirectoryMembership[] }): MailValues {
+export function recipientValues(p: { name: string; email: string; memberships?: DirectoryMembership[] }): MailValues {
   const m = p.memberships?.[0];
   return {
     name: p.name,
@@ -318,7 +318,7 @@ function recipientValues(p: { name: string; email: string; memberships?: Directo
 
 // ─── Templates ──────────────────────────────────────────────────────────────
 
-export const TEMPLATE_CATEGORIES = ["ONBOARDING", "TESTING", "NOTICE", "REMINDER", "OTHER"] as const;
+export const TEMPLATE_CATEGORIES = ["ONBOARDING", "TESTING", "NOTICE", "REMINDER", "REPORT", "OTHER"] as const;
 
 export const SaveTemplateSchema = z.object({
   id: z.string().uuid().optional(),
@@ -330,7 +330,7 @@ export const SaveTemplateSchema = z.object({
   scope: z.enum(["PLATFORM", "ORG"]).default("ORG"),
 });
 
-function assertKnownPlaceholders(subject: string, body: string) {
+export function assertKnownPlaceholders(subject: string, body: string) {
   const unknown = unknownPlaceholders(subject, body);
   if (unknown.length) {
     throw new ValidationError(
@@ -339,7 +339,7 @@ function assertKnownPlaceholders(subject: string, body: string) {
   }
 }
 
-type TemplateRow = {
+export type TemplateRow = {
   id: string;
   tenant_id: string | null;
   system_key: string | null;
@@ -367,7 +367,7 @@ function templateView(t: TemplateRow, ctx: TenantContext) {
   };
 }
 
-async function loadTemplate(tx: SqlClient, ctx: TenantContext | null, id: string): Promise<TemplateRow> {
+export async function loadTemplate(tx: SqlClient, ctx: TenantContext | null, id: string): Promise<TemplateRow> {
   const t = (await tx.query<TemplateRow>("SELECT * FROM core_platform.mail_templates WHERE id = $1", [id])).rows[0];
   if (!t || (ctx && t.tenant_id && t.tenant_id !== ctx.tenantId)) throw new NotFoundError("Template not found.");
   return t;
@@ -790,6 +790,10 @@ export async function saveAutomation(ctx: TenantContext, raw: z.input<typeof Sav
     if (same && same.id !== input.id) throw new ConflictError(`An automation called "${input.name}" already exists.`);
     const id = input.id ?? uuidv7();
     if (input.id) {
+      const made = (await tx.query<{ page_key: string | null }>("SELECT page_key FROM core_platform.mail_automations WHERE id = $1", [input.id])).rows[0];
+      if (made?.page_key) {
+        throw new ConflictError("This schedule was made with a page's email button. Delete it and schedule it again from that page.");
+      }
       // Any change needs a fresh approval before it sends again.
       const res = await tx.query(
         `UPDATE core_platform.mail_automations SET name = $2, trigger_type = $3, trigger_config = $4::jsonb, template_id = $5,
@@ -890,10 +894,16 @@ type AutomationRow = {
   trigger_type: "USER_CREATED" | "TESTING_ROUND_STARTED" | "SCHEDULE";
   trigger_config: { orgTypes?: OrgType[]; frequency?: "DAILY" | "WEEKLY" | "MONTHLY"; weekday?: number; monthDay?: number };
   template_id: string;
-  audience: z.infer<typeof AudienceSchema>;
+  /** ADDRESSES: a schedule made with a page's email button (mail-module.service). */
+  audience: z.infer<typeof AudienceSchema> | { kind: "ADDRESSES"; to: unknown; cc: unknown; bcc: unknown };
   status: string;
   requested_by: string | null;
   approved_by: string | null;
+  page_key: string | null;
+  report_key: string | null;
+  report_params: unknown;
+  mail_subject: string | null;
+  mail_body: string | null;
 };
 
 export type MailEvent = { type: "USER_CREATED"; userId: string } | { type: "TESTING_ROUND_STARTED"; releaseId: string };
@@ -917,54 +927,65 @@ async function runAutomation(a: AutomationRow, eventKey: string, event: MailEven
   let detail: string | null = null;
   let batchId: string | null = null;
   try {
-    const prep = await withSystemTx(async (tx) => {
-      const template = await loadTemplate(tx, null, a.template_id);
-      const directory = await loadDirectory(tx);
-      const byId = new Map(directory.map((p) => [p.userId, p]));
-      let people: DirectoryPerson[] = [];
-      let extra: string[] = [];
-      if (a.audience.kind === "TRIGGER_USER" && event?.type === "USER_CREATED") {
-        const p = byId.get(event.userId);
-        const orgTypes = a.trigger_config.orgTypes ?? [];
-        if (p && (orgTypes.length === 0 || p.memberships.some((m) => orgTypes.includes(m.orgType)))) people = [p];
-      } else if (a.audience.kind === "TESTERS") {
-        people = directory.filter((p) => p.isTester);
-      } else if (a.audience.kind === "LIST") {
-        const l = (
-          await tx.query<{ user_ids: string[]; emails: string[] }>("SELECT user_ids, emails FROM core_platform.mail_lists WHERE id = $1", [
-            a.audience.listId,
-          ])
-        ).rows[0];
-        people = (l?.user_ids ?? []).map((id) => byId.get(id)).filter((p): p is DirectoryPerson => Boolean(p));
-        extra = l?.emails ?? [];
-      } else if (a.audience.kind === "USERS") {
-        people = a.audience.userIds.map((id) => byId.get(id)).filter((p): p is DirectoryPerson => Boolean(p));
+    if (a.audience.kind === "ADDRESSES") {
+      // One email (To / CC / BCC) with the page's report attached.
+      const { runAddressedAutomation } = await import("@/src/core/notify/mail-module.service");
+      const r = await runAddressedAutomation(a);
+      if (r) {
+        batchId = r.batchId;
+        status = r.status === "SENT" ? "SENT" : "FAILED";
+        detail = r.status === "SENT" ? `${r.recipients} sent${r.attachments.length ? `, ${r.attachments.join(", ")}` : ""}` : (r.error ?? r.status).slice(0, 500);
       }
-      const recipients: Recipient[] = people.map((p) => ({ userId: p.userId, email: p.email, name: p.name, memberships: p.memberships }));
-      const have = new Set(recipients.map((r) => r.email.toLowerCase()));
-      for (const e of extra) if (!have.has(e.toLowerCase())) recipients.push({ userId: null, email: e, name: e.split("@")[0] });
-      const release =
-        event?.type === "TESTING_ROUND_STARTED" ? await currentRelease(tx, event.releaseId) : await currentRelease(tx);
-      // Automated emails go out in the approver's name.
-      const sender = await senderFor(tx, a.approved_by ?? a.requested_by, null);
-      return { template, recipients, release, sender };
-    });
-    if (prep.recipients.length) {
-      const r = await deliverBatch({
-        tenantId: null,
-        source: "AUTOMATION",
-        automationId: a.id,
-        templateId: prep.template.id,
-        subject: prep.template.subject,
-        body: prep.template.body,
-        recipients: prep.recipients.slice(0, MAX_RECIPIENTS_PER_SEND),
-        sender: prep.sender,
-        release: prep.release,
-        purpose: prep.template.system_key ?? "mail_automation",
+    } else {
+      const prep = await withSystemTx(async (tx) => {
+        const template = await loadTemplate(tx, null, a.template_id);
+        const directory = await loadDirectory(tx);
+        const byId = new Map(directory.map((p) => [p.userId, p]));
+        let people: DirectoryPerson[] = [];
+        let extra: string[] = [];
+        if (a.audience.kind === "TRIGGER_USER" && event?.type === "USER_CREATED") {
+          const p = byId.get(event.userId);
+          const orgTypes = a.trigger_config.orgTypes ?? [];
+          if (p && (orgTypes.length === 0 || p.memberships.some((m) => orgTypes.includes(m.orgType)))) people = [p];
+        } else if (a.audience.kind === "TESTERS") {
+          people = directory.filter((p) => p.isTester);
+        } else if (a.audience.kind === "LIST") {
+          const l = (
+            await tx.query<{ user_ids: string[]; emails: string[] }>("SELECT user_ids, emails FROM core_platform.mail_lists WHERE id = $1", [
+              a.audience.listId,
+            ])
+          ).rows[0];
+          people = (l?.user_ids ?? []).map((id) => byId.get(id)).filter((p): p is DirectoryPerson => Boolean(p));
+          extra = l?.emails ?? [];
+        } else if (a.audience.kind === "USERS") {
+          people = a.audience.userIds.map((id) => byId.get(id)).filter((p): p is DirectoryPerson => Boolean(p));
+        }
+        const recipients: Recipient[] = people.map((p) => ({ userId: p.userId, email: p.email, name: p.name, memberships: p.memberships }));
+        const have = new Set(recipients.map((r) => r.email.toLowerCase()));
+        for (const e of extra) if (!have.has(e.toLowerCase())) recipients.push({ userId: null, email: e, name: e.split("@")[0] });
+        const release =
+          event?.type === "TESTING_ROUND_STARTED" ? await currentRelease(tx, event.releaseId) : await currentRelease(tx);
+        // Automated emails go out in the approver's name.
+        const sender = await senderFor(tx, a.approved_by ?? a.requested_by, null);
+        return { template, recipients, release, sender };
       });
-      batchId = r.batchId;
-      status = r.failed === 0 ? "SENT" : r.sent === 0 ? "FAILED" : "PARTIAL";
-      detail = r.failed ? r.failures.map((f) => `${f.email}: ${f.error}`).join("; ").slice(0, 500) : `${r.sent} sent`;
+      if (prep.recipients.length) {
+        const r = await deliverBatch({
+          tenantId: null,
+          source: "AUTOMATION",
+          automationId: a.id,
+          templateId: prep.template.id,
+          subject: prep.template.subject,
+          body: prep.template.body,
+          recipients: prep.recipients.slice(0, MAX_RECIPIENTS_PER_SEND),
+          sender: prep.sender,
+          release: prep.release,
+          purpose: prep.template.system_key ?? "mail_automation",
+        });
+        batchId = r.batchId;
+        status = r.failed === 0 ? "SENT" : r.sent === 0 ? "FAILED" : "PARTIAL";
+        detail = r.failed ? r.failures.map((f) => `${f.email}: ${f.error}`).join("; ").slice(0, 500) : `${r.sent} sent`;
+      }
     }
   } catch (err) {
     status = "FAILED";
@@ -1084,7 +1105,7 @@ export async function getMailCenter(ctx: TenantContext) {
     const seeAll = ctx.orgType === "PLATFORM_OPERATOR" && caps.canManage;
     const batches = (
       await tx.query(
-        `SELECT b.id, b.source, b.subject, b.recipient_count, b.sent_count, b.failed_count, b.created_at,
+        `SELECT b.id, b.source, b.subject, b.recipient_count, b.sent_count, b.failed_count, b.created_at, b.page_key, b.report_key,
                 u.full_name AS sent_by, a.name AS automation, t.name AS template
          FROM core_platform.mail_batches b
          LEFT JOIN core_iam.users u ON u.id = b.sent_by
@@ -1100,6 +1121,7 @@ export async function getMailCenter(ctx: TenantContext) {
         ? (
             await tx.query(
               `SELECT a.id, a.name, a.trigger_type, a.trigger_config, a.template_id, a.audience, a.status, a.self_approved,
+                      a.page_key, a.report_key, a.report_params, a.mail_subject,
                       a.decision_note, a.approved_at, a.last_run_at, a.last_run_status, a.run_count, a.updated_at,
                       t.name AS template_name, rq.full_name AS requested_by, ap.full_name AS approved_by, a.requested_by AS requested_by_id
                FROM core_platform.mail_automations a

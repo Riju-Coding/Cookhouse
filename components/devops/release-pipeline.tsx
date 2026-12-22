@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react"
 import { AlertTriangle, CheckCircle2, ChevronDown, CircleDot, ExternalLink, FlaskConical, GitBranch, GitCommitHorizontal, History, Loader2, PlayCircle, RefreshCw, Rocket, RotateCcw, ShieldCheck, ThumbsDown, ThumbsUp, Undo2, Workflow, XCircle, Mail } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { PageMailButton } from "@/components/mail/page-mail-button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -234,10 +235,13 @@ export function ReleasePipeline() {
             {data.repo} · synced {timeAgo(data.lastSyncedAt ? new Date(data.lastSyncedAt).toISOString() : null)}
           </p>
         </div>
-        <Button size="sm" variant="outline" disabled={busy === "sync"} onClick={() => run("sync", { action: "SYNC" }, "Synced from GitHub.")}>
-          {busy === "sync" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1.5 h-3.5 w-3.5" />}
-          Sync from GitHub
-        </Button>
+        <div className="flex gap-2">
+          <PageMailButton page="inhouse-devops-pm" label="Email the team" />
+          <Button size="sm" variant="outline" disabled={busy === "sync"} onClick={() => run("sync", { action: "SYNC" }, "Synced from GitHub.")}>
+            {busy === "sync" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1.5 h-3.5 w-3.5" />}
+            Sync from GitHub
+          </Button>
+        </div>
       </div>
 
       {message && <Banner {...message} />}

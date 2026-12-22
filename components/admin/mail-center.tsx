@@ -12,12 +12,14 @@ import {
   Eye,
   FileText,
   FlaskConical,
+  LayoutGrid,
   Link2,
   List,
   ListChecks,
   Loader2,
   Mail,
   MousePointerClick,
+  Paperclip,
   Pause,
   Pencil,
   Play,
@@ -56,6 +58,8 @@ import {
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { MailSettings } from "@/components/admin/mail-settings"
+import { PageButtonsSettings } from "@/components/mail/page-buttons-settings"
+import { mailPage, mailReport } from "@/src/core/notify/mail-pages"
 
 // ─── Types (as the API returns them) ────────────────────────────────────────
 
@@ -96,6 +100,13 @@ type Audience =
   | { kind: "TESTERS" }
   | { kind: "LIST"; listId: string }
   | { kind: "USERS"; userIds: string[] }
+  /** A schedule made with a page's email button. */
+  | { kind: "ADDRESSES"; to: AddressSet; cc: AddressSet; bcc: AddressSet }
+
+interface AddressSet {
+  userIds: string[]
+  emails: string[]
+}
 
 type TriggerType = "USER_CREATED" | "TESTING_ROUND_STARTED" | "SCHEDULE"
 
@@ -124,11 +135,15 @@ interface Automation {
   requested_by: string | null
   requested_by_id: string | null
   approved_by: string | null
+  page_key: string | null
+  report_key: string | null
 }
 
 interface Batch {
   id: string
-  source: "COMPOSE" | "AUTOMATION"
+  source: "COMPOSE" | "AUTOMATION" | "PAGE"
+  page_key: string | null
+  report_key: string | null
   subject: string
   recipient_count: number
   sent_count: number
@@ -158,13 +173,14 @@ interface CenterData {
   release: { number: string; title: string; testingUrl: string | null; status: string } | null
 }
 
-type Category = "ONBOARDING" | "TESTING" | "NOTICE" | "REMINDER" | "OTHER"
+type Category = "ONBOARDING" | "TESTING" | "NOTICE" | "REMINDER" | "REPORT" | "OTHER"
 
 const CATEGORY_LABEL: Record<Category, string> = {
   ONBOARDING: "Onboarding",
   TESTING: "Testing",
   NOTICE: "Notice",
   REMINDER: "Reminder",
+  REPORT: "Report",
   OTHER: "Other",
 }
 
@@ -173,6 +189,7 @@ const CATEGORY_TONE: Record<Category, string> = {
   TESTING: "bg-violet-50 text-violet-700 border-violet-200",
   NOTICE: "bg-sky-50 text-sky-700 border-sky-200",
   REMINDER: "bg-amber-50 text-amber-700 border-amber-200",
+  REPORT: "bg-teal-50 text-teal-700 border-teal-200",
   OTHER: "bg-slate-50 text-slate-700 border-slate-200",
 }
 
@@ -250,6 +267,12 @@ function describeAudience(a: Audience, lists: MailList[], people: Person[]): str
   if (a.kind === "TRIGGER_USER") return "The new user"
   if (a.kind === "TESTERS") return "Everyone who can test releases"
   if (a.kind === "LIST") return `List: ${lists.find((l) => l.id === a.listId)?.name ?? "(removed)"}`
+  if (a.kind === "ADDRESSES") {
+    const n = (s: AddressSet | undefined) => (s?.userIds.length ?? 0) + (s?.emails.length ?? 0)
+    const named = (a.to?.userIds ?? []).map((id) => people.find((p) => p.userId === id)?.name).filter(Boolean)
+    const to = named.length && named.length === n(a.to) && named.length <= 3 ? named.join(", ") : `${n(a.to)} in To`
+    return [to, n(a.cc) ? `${n(a.cc)} CC` : "", n(a.bcc) ? `${n(a.bcc)} BCC` : ""].filter(Boolean).join(" · ")
+  }
   const names = a.userIds.map((id) => people.find((p) => p.userId === id)?.name).filter(Boolean)
   return names.length <= 3 ? names.join(", ") : `${names.slice(0, 3).join(", ")} +${names.length - 3}`
 }
@@ -585,7 +608,7 @@ interface AutomationForm {
   weekday: number
   monthDay: number
   templateId: string
-  audienceKind: Audience["kind"]
+  audienceKind: Exclude<Audience["kind"], "ADDRESSES">
   listId: string
   userIds: Set<string>
 }
@@ -880,7 +903,7 @@ export function MailCenter() {
       weekday: a.trigger_config.weekday ?? 1,
       monthDay: a.trigger_config.monthDay ?? 1,
       templateId: a.template_id,
-      audienceKind: a.audience.kind,
+      audienceKind: a.audience.kind === "ADDRESSES" ? "USERS" : a.audience.kind,
       listId: a.audience.kind === "LIST" ? a.audience.listId : data.lists[0]?.id ?? "",
       userIds: new Set(a.audience.kind === "USERS" ? a.audience.userIds : []),
     })
@@ -952,6 +975,11 @@ export function MailCenter() {
           <TabsTrigger value="sent" className="gap-1.5">
             <ListChecks className="h-3.5 w-3.5" /> Sent
           </TabsTrigger>
+          {me.canManage && (
+            <TabsTrigger value="pages" className="gap-1.5">
+              <LayoutGrid className="h-3.5 w-3.5" /> Page buttons
+            </TabsTrigger>
+          )}
           {me.canManage && (
             <TabsTrigger value="servers" className="gap-1.5">
               <Zap className="h-3.5 w-3.5" /> Servers &amp; log
@@ -1267,7 +1295,11 @@ export function MailCenter() {
                           <Clock className="h-3 w-3 text-slate-400" /> {describeTrigger(a)}
                         </dd>
                         <dt className="text-slate-500">Sends</dt>
-                        <dd>{a.template_name}</dd>
+                        <dd>
+                          {a.report_key ? `${mailReport(a.report_key)?.label ?? a.report_key} (attached) · ` : ""}
+                          {a.template_name}
+                          {a.page_key && <span className="text-slate-500"> · from {mailPage(a.page_key)?.label ?? a.page_key}</span>}
+                        </dd>
                         <dt className="text-slate-500">To</dt>
                         <dd>{describeAudience(a.audience, data.lists, data.people)}</dd>
                         <dt className="text-slate-500">Requested</dt>
@@ -1329,7 +1361,7 @@ export function MailCenter() {
                             <Play className="mr-1 h-3.5 w-3.5" /> Send now
                           </Button>
                         )}
-                        {me.canManage && (
+                        {me.canManage && !a.page_key && (
                           <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => editAutomation(a)}>
                             <Pencil className="mr-1 h-3.5 w-3.5" /> Edit
                           </Button>
@@ -1463,6 +1495,10 @@ export function MailCenter() {
                               <span className="inline-flex items-center gap-1">
                                 <Workflow className="h-3 w-3 text-violet-600" /> {b.automation ?? "Automation"}
                               </span>
+                            ) : b.source === "PAGE" ? (
+                              <span className="inline-flex items-center gap-1" title={b.report_key ? mailReport(b.report_key)?.label : undefined}>
+                                <Paperclip className="h-3 w-3 text-teal-600" /> {b.sent_by ?? "—"} · {mailPage(b.page_key ?? "")?.label ?? "Page"}
+                              </span>
                             ) : (
                               b.sent_by ?? "—"
                             )}
@@ -1505,6 +1541,12 @@ export function MailCenter() {
             </CardContent>
           </Card>
         </TabsContent>
+
+        {me.canManage && (
+          <TabsContent value="pages" className="mt-4">
+            <PageButtonsSettings templates={data.templates.filter((t) => t.scope === "PLATFORM")} people={data.people} />
+          </TabsContent>
+        )}
 
         {me.canManage && (
           <TabsContent value="servers" className="mt-4">
@@ -1785,7 +1827,7 @@ export function MailCenter() {
 
               <div>
                 <Label className="text-xs">Send to</Label>
-                <Select value={automationForm.audienceKind} onValueChange={(v) => setAutomationForm({ ...automationForm, audienceKind: v as Audience["kind"] })}>
+                <Select value={automationForm.audienceKind} onValueChange={(v) => setAutomationForm({ ...automationForm, audienceKind: v as Exclude<Audience["kind"], "ADDRESSES"> })}>
                   <SelectTrigger className="mt-1 h-9">
                     <SelectValue />
                   </SelectTrigger>

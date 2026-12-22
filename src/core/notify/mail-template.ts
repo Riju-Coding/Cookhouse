@@ -16,7 +16,7 @@
 export interface MailVariable {
   key: string;
   label: string;
-  group: "Recipient" | "Sender" | "Links" | "Testing";
+  group: "Recipient" | "Sender" | "Links" | "Testing" | "Report";
   example: string;
 }
 
@@ -44,7 +44,13 @@ export const MAIL_VARIABLES: readonly MailVariable[] = [
   { key: "release_number", label: "Release number", group: "Testing", example: "REL-0006" },
   { key: "release_title", label: "Release title", group: "Testing", example: "Mail Center" },
   { key: "release_notes", label: "What to check", group: "Testing", example: "- Send a test email\n- Approve an automation" },
+  { key: "report_name", label: "Report name", group: "Report", example: "Daily Stock Card" },
+  { key: "report_period", label: "Report period", group: "Report", example: "21 Dec 2026" },
+  { key: "report_summary", label: "Report key figures", group: "Report", example: "- Items: 412\n- Closing value: ₹4,85,210" },
 ];
+
+/** Placeholders filled from a report; only page emails that attach a report have them. */
+export const REPORT_VARIABLE_KEYS = ["report_name", "report_period", "report_summary"] as const;
 
 const KNOWN = new Set(MAIL_VARIABLES.map((v) => v.key));
 const PLACEHOLDER_RE = /\{\{\s*([a-z_]+)\s*\}\}/g;

@@ -21,6 +21,13 @@ import {
   saveTemplate,
   sendFromCompose,
 } from "@/src/core/notify/mail-center.service";
+import {
+  PageSettingsSchema,
+  ReportSettingsSchema,
+  getPageSettings,
+  savePageSettings,
+  saveReportSettings,
+} from "@/src/core/notify/mail-module.service";
 
 export const runtime = "nodejs";
 // A send personalises each email (up to 100), a few at a time.
@@ -43,10 +50,15 @@ const ActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("PAUSE_AUTOMATION"), id: z.string().uuid() }),
   z.object({ action: z.literal("DELETE_AUTOMATION"), id: z.string().uuid() }),
   z.object({ action: z.literal("RUN_AUTOMATION_NOW"), id: z.string().uuid() }),
+  z.object({ action: z.literal("SAVE_PAGE_SETTINGS"), settings: PageSettingsSchema }),
+  z.object({ action: z.literal("SAVE_REPORT_SETTINGS"), settings: ReportSettingsSchema }),
 ]);
 
-/** Mail Center data (people you may email, templates, lists, automations, recent sends), or one send's emails. */
+/** Mail Center data (people you may email, templates, lists, automations, recent sends), one send's emails, or ?view=pages. */
 export const GET = withApiHandler({ requireAuth: true }, async ({ req, ctx }) => {
+  if (req.nextUrl.searchParams.get("view") === "pages") {
+    return NextResponse.json({ pages: await getPageSettings(ctx!) }, { headers: { "Cache-Control": "no-store" } });
+  }
   const batch = req.nextUrl.searchParams.get("batch");
   if (batch) {
     const id = z.string().uuid().parse(batch);
@@ -84,5 +96,11 @@ export const POST = withApiHandler({ requireAuth: true, rateLimitPerMin: 60 }, a
       return NextResponse.json({ ok: true });
     case "RUN_AUTOMATION_NOW":
       return NextResponse.json(await runAutomationNow(ctx!, body.id));
+    case "SAVE_PAGE_SETTINGS":
+      await savePageSettings(ctx!, body.settings);
+      return NextResponse.json({ ok: true });
+    case "SAVE_REPORT_SETTINGS":
+      await saveReportSettings(ctx!, body.settings);
+      return NextResponse.json({ ok: true });
   }
 });

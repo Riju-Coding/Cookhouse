@@ -40,6 +40,7 @@ import { DispatchVarianceTab } from "@/components/admin/stock-dispatch-variance-
 import { StockItemTrailDialog } from "@/components/admin/stock-item-trail-dialog"
 import { StockChangeReview } from "@/components/admin/stock-change-review"
 import { StockDailyCardDialog } from "@/components/admin/stock-daily-card-dialog"
+import { PageMailButton } from "@/components/mail/page-mail-button"
 import { StockLedgerDrilldownRow, type DrilldownSection } from "@/components/admin/stock-ledger-drilldown"
 import { StockEntryEditRow, type StockEditMode } from "@/components/admin/stock-entry-editor"
 import {
@@ -89,7 +90,6 @@ import {
   IndianRupee,
   Layers,
   Loader2,
-  Mail,
   Package,
   Pencil,
   Plus,
@@ -1461,9 +1461,10 @@ export function StockManagementWorkspace() {
             </>
           )}
           <Button variant="outline" size="sm" onClick={() => setStockCardOpen(true)}>
-            <Mail className="h-4 w-4 mr-1.5 text-emerald-700" />
+            <FileSpreadsheet className="h-4 w-4 mr-1.5 text-emerald-700" />
             Daily Stock Card
           </Button>
+          <PageMailButton page="stock-management" label="Email report" />
           {can.exportReports && (
             <Button size="sm" onClick={handleExportExcel} disabled={exporting} className="bg-emerald-700 hover:bg-emerald-800 text-white">
               {exporting ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Download className="h-4 w-4 mr-1.5" />}

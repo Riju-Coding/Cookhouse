@@ -157,6 +157,31 @@ async function generate(req: StockCardRequest, generatedBy?: string): Promise<Ge
   return { buffer, fileName: stockCardFileName(model), title: stockCardTitle(model), totals: stockCardTotals(model), days: model.days?.length || 1 };
 }
 
+/**
+ * Builds the card with no permission check: for the page mail module, which checks the
+ * sender's stock permissions itself (mail-reports.ts), and for approved schedules.
+ */
+export async function generateStockCardReport(req: StockCardRequest, generatedBy?: string): Promise<GeneratedStockCard> {
+  return generate(req, generatedBy);
+}
+
+/** The card's key figures for an email (no ₹ lines in quantity mode). */
+export function stockCardSummaryRows(totals: StockCardTotals, mode: StockCardMode): Array<[string, string]> {
+  const rows: Array<[string, string]> = [
+    ["Items", String(totals.items)],
+    ["Items with negative closing", String(totals.negativeItems)],
+  ];
+  if (mode !== "qty") {
+    rows.push(
+      ["Opening value", inr(totals.openingAmount)],
+      ["Purchases", inr(totals.purchaseAmount)],
+      ["Consumption", inr(totals.outAmount)],
+      ["Closing value", inr(totals.closingAmount)]
+    );
+  }
+  return rows;
+}
+
 function callerLabel(caller: LegacyCallerContext): string {
   return caller.email || caller.legacyUserId || "user";
 }
@@ -175,19 +200,7 @@ const escapeHtml = (s: string) =>
 const inr = (n: number) => `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
 function cardEmail(card: GeneratedStockCard, mode: StockCardMode, note: string | null, sender: string) {
-  const t = card.totals;
-  const rows: Array<[string, string]> = [
-    ["Items", String(t.items)],
-    ["Items with negative closing", String(t.negativeItems)],
-  ];
-  if (mode !== "qty") {
-    rows.push(
-      ["Opening value", inr(t.openingAmount)],
-      ["Purchases", inr(t.purchaseAmount)],
-      ["Consumption", inr(t.outAmount)],
-      ["Closing value", inr(t.closingAmount)]
-    );
-  }
+  const rows = stockCardSummaryRows(card.totals, mode);
   const table = rows
     .map(
       ([k, v]) =>
