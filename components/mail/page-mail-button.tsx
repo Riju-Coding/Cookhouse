@@ -623,7 +623,7 @@ export function PageMailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[94vh] max-w-6xl overflow-y-auto bg-slate-50">
+      <DialogContent className="flex h-[96vh] max-h-[96vh] w-[98vw] max-w-[98vw] flex-col gap-3 overflow-hidden bg-slate-50 p-5 sm:max-w-[98vw]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Mail className="h-5 w-5 text-emerald-700" /> Email from {data?.page.label ?? "this page"}
@@ -657,7 +657,8 @@ export function PageMailDialog({
                 <AlertDescription className="text-emerald-900">{done}</AlertDescription>
               </Alert>
             )}
-            <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,0.9fr)]">
+            <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+            <div className="grid gap-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
               <div className="space-y-3">
                 <Step n={1} title="Report">
                   <Select value={reportKey} onValueChange={(v) => chooseReport(v, data)}>
@@ -783,7 +784,7 @@ export function PageMailDialog({
                 </Step>
               </div>
 
-              <div className="space-y-2 lg:sticky lg:top-0 lg:self-start">
+              <div className="flex flex-col gap-2 lg:sticky lg:top-0 lg:h-[calc(96vh-200px)] lg:self-start">
                 <div className="flex items-center justify-between">
                   <Label className="text-xs font-semibold uppercase tracking-wide text-slate-500">Preview</Label>
                   {report && (
@@ -796,8 +797,9 @@ export function PageMailDialog({
                   <span className="text-slate-500">Subject: </span>
                   <span className="font-medium">{preview?.subject ?? subject}</span>
                 </div>
-                <iframe title="Email preview" sandbox="" srcDoc={preview?.html ?? ""} className="h-[560px] w-full rounded-md border bg-white" />
+                <iframe title="Email preview" sandbox="" srcDoc={preview?.html ?? ""} className="h-[70vh] w-full flex-1 rounded-md border bg-white lg:h-auto" />
               </div>
+            </div>
             </div>
 
             {scheduleOpen && (

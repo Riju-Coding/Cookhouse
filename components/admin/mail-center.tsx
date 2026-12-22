@@ -1632,7 +1632,7 @@ export function MailCenter() {
 
       {/* Template editor */}
       <Dialog open={Boolean(templateForm)} onOpenChange={(o) => !o && setTemplateForm(null)}>
-        <DialogContent className="max-h-[92vh] max-w-6xl overflow-y-auto">
+        <DialogContent className="max-h-[92vh] max-w-6xl sm:max-w-6xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{templateForm?.id ? "Edit template" : "New template"}</DialogTitle>
             <DialogDescription>Write it once with placeholders; each person sees their own name, company and links.</DialogDescription>
@@ -1704,7 +1704,7 @@ export function MailCenter() {
 
       {/* Automation editor */}
       <Dialog open={Boolean(automationForm)} onOpenChange={(o) => !o && setAutomationForm(null)}>
-        <DialogContent className="max-h-[92vh] max-w-3xl overflow-y-auto">
+        <DialogContent className="max-h-[92vh] max-w-3xl sm:max-w-3xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{automationForm?.id ? "Edit automation" : "New automation"}</DialogTitle>
             <DialogDescription>Saving sends it for approval. Nothing goes out until an approver switches it on.</DialogDescription>
@@ -1883,7 +1883,7 @@ export function MailCenter() {
 
       {/* List editor */}
       <Dialog open={Boolean(listForm)} onOpenChange={(o) => !o && setListForm(null)}>
-        <DialogContent className="max-h-[92vh] max-w-2xl overflow-y-auto">
+        <DialogContent className="max-h-[92vh] max-w-2xl sm:max-w-2xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{listForm?.id ? "Edit list" : "New list"}</DialogTitle>
             <DialogDescription>Only people you can email can be in your lists.</DialogDescription>
