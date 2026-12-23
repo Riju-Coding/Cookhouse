@@ -80,6 +80,7 @@ export const PERMISSION_ROUTES: ReadonlyArray<{ route: string; anyOf: readonly s
     anyOf: ["devops.release:test", "devops.deploy:request", "devops.release:approve", "devops.vault:manage"],
   },
   { route: "/admin/mail-settings", anyOf: ["platform.mail:manage", "platform.mail:send", "platform.mail:approve"] },
+  { route: "/admin/people", anyOf: ["people.directory:read", "people.directory:manage"] },
 ];
 
 export function routesForPermissions(permissions: ReadonlySet<string>): string[] {

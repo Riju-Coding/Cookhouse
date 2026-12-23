@@ -23,11 +23,16 @@ import { ActivityTracker } from "@/components/attendance/ActivityTracker";
 import { SessionTimeTracker } from "@/components/attendance/SessionTimeTracker";
 import { UiVersionToggle } from "@/components/admin/ui-version-toggle";
 import {
-  ECOSYSTEM_TABS,
   type AdminNavItem,
   type InhouseEcosystem,
   type UiMode,
 } from "@/components/admin/nav-registry";
+import {
+  environmentEcosystemTabs,
+  environmentFor,
+  environmentHomeRedirect,
+  roleLabel,
+} from "@/components/admin/environments";
 
 interface InhouseEnterpriseShellProps {
   children: React.ReactNode;
@@ -78,6 +83,7 @@ function canSeeV2Route(href: string, session: AuthMeSession): boolean {
       if (isDevOnly) return false;
       return orgType === "CLIENT" || (orgType === "PLATFORM_OPERATOR" && permSet.has("org.location:read"));
     case "/admin/inhouse-people":
+    case "/admin/people":
       return permSet.has("people.directory:read") || permSet.has("people.directory:manage");
     case "/admin/inhouse-workplace":
       return orgType === "PLATFORM_OPERATOR" || permSet.has("work.item:read") || permSet.has("hrms.attendance:self");
@@ -129,6 +135,15 @@ export function InhouseEnterpriseShell({
     };
   }, [pathname]);
 
+  const environment = environmentFor(pgSession?.orgType);
+  const ecosystemTabs = useMemo(() => environmentEcosystemTabs(pgSession?.orgType), [pgSession?.orgType]);
+
+  // Vendor and company users land on their own home instead of the operator dashboard.
+  useEffect(() => {
+    const target = environmentHomeRedirect(pgSession?.orgType, pathname);
+    if (target) router.replace(target);
+  }, [pgSession?.orgType, pathname, router]);
+
   const handleEnvSwitch = async (targetTenantId: string) => {
     if (!targetTenantId || targetTenantId === pgSession?.activeTenantId) return;
     setSwitchingEnv(true);
@@ -145,9 +160,7 @@ export function InhouseEnterpriseShell({
       if (res.ok) {
         const data = await res.json();
         const orgType = data?.activeTenant?.orgType as "PLATFORM_OPERATOR" | "VENDOR" | "CLIENT" | undefined;
-        if (orgType === "VENDOR") router.push("/admin/inhouse-vendor-erp");
-        else if (orgType === "CLIENT") router.push("/admin/inhouse-client-portal");
-        else router.push("/admin/inhouse-core");
+        router.push(environmentFor(orgType)?.home ?? "/admin/inhouse-core");
         router.refresh();
         window.location.reload();
       }
@@ -222,7 +235,7 @@ export function InhouseEnterpriseShell({
           Ecosystem Workspace
         </div>
         <div className="grid grid-cols-2 gap-1.5 px-1">
-          {ECOSYSTEM_TABS.map((tab) => (
+          {ecosystemTabs.map((tab) => (
             <button
               key={tab.key}
               type="button"
@@ -337,7 +350,7 @@ export function InhouseEnterpriseShell({
           <Menu className="h-5 w-5" />
         </Button>
 
-        <Link href="/admin" className="flex items-center gap-2 shrink-0">
+        <Link href={environment?.home ?? "/admin"} className="flex items-center gap-2 shrink-0">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow">
             <Sparkles className="h-4 w-4" />
           </div>
@@ -401,16 +414,21 @@ export function InhouseEnterpriseShell({
             </Link>
           )}
 
-          <div className="hidden xl:flex items-center gap-1.5 rounded-full bg-slate-900 border border-slate-800 px-2.5 py-1 text-[11px] text-slate-300">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            <span>
-              {pgSession
-                ? pgSession.roles[0] || pgSession.orgType
-                : isSuperAdmin
-                  ? "Super Admin"
-                  : userType || "Operator"}
-            </span>
-          </div>
+          {environment ? (
+            <div
+              title={environment.description}
+              className={cn("hidden md:flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium", environment.badge)}
+            >
+              <span className={cn("h-1.5 w-1.5 rounded-full", environment.dot)} />
+              <span>{environment.label}</span>
+              {pgSession?.roles[0] && <span className="hidden xl:inline font-normal opacity-75">{roleLabel(pgSession.roles[0])}</span>}
+            </div>
+          ) : (
+            <div className="hidden xl:flex items-center gap-1.5 rounded-full bg-slate-900 border border-slate-800 px-2.5 py-1 text-[11px] text-slate-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              <span>{isSuperAdmin ? "Super Admin" : userType || "Operator"}</span>
+            </div>
+          )}
 
           <div className="hidden md:block text-xs text-slate-300">
             <SessionTimeTracker />
